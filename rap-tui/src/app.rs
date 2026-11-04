@@ -1,12 +1,19 @@
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use crossterm::event::{Event, KeyCode, KeyEventKind, MouseEventKind};
-use rap_engine::{AudioEngine, probe::probe_duration, tokio::{select, time::sleep}};
+use rap_core::{
+    queue,
+    scanner::{self, Entry},
+};
+use rap_engine::{
+    AudioEngine,
+    tokio::{select, time::sleep},
+};
+use rap_i18n::Strings;
 use rap_store::Store;
-
-use crate::{i18n::Strings, queue, scanner::{self, Entry}, ui};
 
 // Интервал тика перерисовки/проверки конца трека.
 const TICK: Duration = Duration::from_millis(150);
@@ -48,12 +55,16 @@ pub struct App {
 }
 
 impl App {
-    pub async fn new(strings: Strings, root: PathBuf) -> Self {
-        let entries = scanner::scan_dir(&root).expect("не удалось прочитать папку");
+    // Собирает приложение. `store` передаётся извне: одно соединение
+    // на процесс. Ошибки (не читается папка, нет аудиоустройства)
+    // возвращаются наружу — TUI ещё не включён, их можно показать в stderr.
+    pub async fn init(strings: Strings, store: Store, root: PathBuf) -> anyhow::Result<Self> {
+        let entries = scanner::scan_dir(&root)
+            .with_context(|| format!("не удалось прочитать папку {}", root.display()))?;
         let audio_files = scanner::audio_list(&entries);
-        let store = Store::open();
+
         let volume = store.get_volume().await.unwrap_or(1.0);
-        let engine = AudioEngine::new();
+        let engine = AudioEngine::new().context("не удалось запустить аудиодвижок")?;
         or_die(
             engine.set_volume(volume).await,
             "не удалось применить громкость",
@@ -74,12 +85,7 @@ impl App {
                     "не удалось запустить трек на паузе",
                 );
                 paused = true;
-                let path2 = path_buf.clone();
-                let duration =
-                    rap_engine::tokio::task::spawn_blocking(move || probe_duration(&path2))
-                        .await
-                        .ok()
-                        .flatten();
+                let duration = probe_duration_blocking(&path_buf).await;
                 // Если файл есть в текущем списке — очередь продолжается с него,
                 // иначе — играем одиночно (после него очередь заканчивается).
                 let index = audio_files
@@ -98,7 +104,7 @@ impl App {
             }
         }
 
-        Self {
+        Ok(Self {
             strings,
             engine,
             store,
@@ -111,24 +117,34 @@ impl App {
             volume,
             running: true,
             last_click: None,
-        }
+        })
     }
 
     pub async fn run(&mut self) {
         let mut rx = crate::input::spawn_event_reader();
         while self.running {
-            let tick = sleep(TICK);
             let event = select! {
-                _ = tick => None,
-                ev = rx.recv() => ev,
+                _ = sleep(TICK) => None,
+                // None — поток чтения событий умер (терминал закрыт):
+                // иначе select раскрутился бы в вечный цикл.
+                ev = rx.recv() => {
+                    match ev {
+                        Some(ev) => Some(ev),
+                        None => {
+                            self.running = false;
+                            break;
+                        }
+                    }
+                },
             };
 
             if let Some(event) = event {
                 self.handle(event).await;
             }
             self.on_tick().await;
-            self.render()
-                .unwrap_or_else(|e| panic!("ошибка отрисовки: {e}"));
+            if let Err(e) = self.render() {
+                panic!("{}: {e}", self.strings.render_error);
+            }
         }
         // Сохраняем позицию текущего трека при выходе
         match &self.track {
@@ -271,11 +287,15 @@ impl App {
         self.rescan();
     }
 
+    // Смена папки. Если скан упал (папку снесли извне) — возвращаемся
+    // к предыдущему содержимому вместо паники.
     fn rescan(&mut self) {
-        let dir = self.stack.last().expect("stack не пуст");
-        self.entries = scanner::scan_dir(dir).expect("не удалось прочитать папку");
-        self.audio_files = scanner::audio_list(&self.entries);
-        self.selected = 0;
+        let dir = self.stack.last().expect("stack не пуст").clone();
+        if let Ok(entries) = scanner::scan_dir(&dir) {
+            self.entries = entries;
+            self.audio_files = scanner::audio_list(&self.entries);
+        }
+        self.selected = self.selected.min(self.entries.len().saturating_sub(1));
     }
 
     async fn toggle_pause(&mut self) {
@@ -300,10 +320,7 @@ impl App {
             "не удалось запустить трек",
         );
 
-        let path2 = path.clone();
-        let duration = select! {
-            d = rap_engine::tokio::task::spawn_blocking(move || probe_duration(&path2)) => d.ok().flatten(),
-        };
+        let duration = probe_duration_blocking(&path).await;
         self.track = Some(Track {
             path,
             duration,
@@ -377,7 +394,7 @@ impl App {
             None => (None, false, 0.0, 0, None),
         };
 
-        ui::render(
+        crate::ui::render(
             &mut out,
             &self.strings,
             &path,
@@ -391,4 +408,13 @@ impl App {
             duration_secs,
         )
     }
+}
+
+// Длительность трека: файл читается синхронно — выносим в блокирующий поток.
+async fn probe_duration_blocking(path: &Path) -> Option<Duration> {
+    let path = path.to_owned();
+    rap_engine::tokio::task::spawn_blocking(move || rap_engine::probe_duration(&path))
+        .await
+        .ok()
+        .flatten()
 }

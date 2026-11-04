@@ -5,8 +5,8 @@ use crossterm::queue;
 use crossterm::style::{Attribute, Print};
 use crossterm::terminal::{Clear, ClearType};
 
-use crate::i18n::Strings;
-use crate::scanner::Entry;
+use rap_core::scanner::Entry;
+use rap_i18n::Strings;
 
 // Частичные блоки заполнения (1/8 .. 7/8 ширины символа): точный край
 // полоски. Пустая часть — пробелы, поэтому тёмный «хвост» частичного

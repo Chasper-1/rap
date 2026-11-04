@@ -5,10 +5,7 @@ use rodio::Source;
 
 use crate::audio_engine::decoder::{OpusSource, SymphoniaSource};
 
-pub async fn open_source(
-    path: &str,
-    channels: u16,
-) -> Option<Box<dyn Source + Send>> {
+pub async fn open_source(path: &str, channels: u16) -> Option<Box<dyn Source + Send>> {
     let path = path.to_owned();
 
     tokio::task::spawn_blocking(move || {
@@ -20,10 +17,7 @@ pub async fn open_source(
                     .map(|src| Box::new(src) as Box<dyn Source + Send>)
             }
 
-            _ => {
-                SymphoniaSource::new(file)
-                    .map(|src| Box::new(src) as Box<dyn Source + Send>)
-            }
+            _ => SymphoniaSource::new(file).map(|src| Box::new(src) as Box<dyn Source + Send>),
         }
     })
     .await

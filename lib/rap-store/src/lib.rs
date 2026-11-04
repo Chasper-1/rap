@@ -77,10 +77,10 @@ impl Store {
     // Закрывает канал и дожидается завершения воркера.
     pub fn shutdown(&mut self) {
         self.tx = None;
-        if let Some(worker) = self.worker.take() {
-            if worker.join().is_err() {
-                eprintln!("[store] воркер завершился с ошибкой");
-            }
+        if let Some(worker) = self.worker.take()
+            && worker.join().is_err()
+        {
+            eprintln!("[store] воркер завершился с ошибкой");
         }
     }
 
@@ -195,7 +195,7 @@ pub fn default_db_path() -> PathBuf {
         .unwrap_or_else(|| {
             std::env::var_os("HOME")
                 .map(|h| PathBuf::from(h).join(".local/share"))
-                .unwrap_or_else(|| std::env::temp_dir())
+                .unwrap_or_else(std::env::temp_dir)
         });
     base.join("rap").join("rap.db")
 }

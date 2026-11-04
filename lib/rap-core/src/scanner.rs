@@ -72,6 +72,23 @@ mod tests {
         assert!(!is_audio("song.mp3.exe"));
     }
 
+    // Регистр расширения значения не имеет.
+    #[test]
+    fn is_audio_case_insensitive() {
+        for ext in ["MP3", "Flac", "WAV", "OGG", "M4A"] {
+            assert!(is_audio(&format!("track.{ext}")), "пропало: track.{ext}");
+        }
+        // Имя, совпадающее с расширением, — без точки: не аудио.
+        assert!(!is_audio("mp3"), "имя без точки не аудио");
+    }
+
+    // is_audio смотрит только на имя файла — работает с полными путями
+    // и юникодом в имени.
+    #[test]
+    fn is_audio_with_full_path() {
+        assert!(is_audio("/mnt/music/композиция-01.wav"));
+    }
+
     #[test]
     fn scan_dir_order_and_filter() {
         let dir = std::env::temp_dir().join(format!("rap_scan_{}", std::process::id()));
@@ -95,6 +112,45 @@ mod tests {
         fs::remove_dir_all(&dir).expect("тестовая папка не удалилась");
     }
 
+    // Папки всегда идут раньше файлов, даже если файлы сортируются раньше.
+    #[test]
+    fn scan_dir_folders_before_files_even_with_early_names() {
+        let dir = std::env::temp_dir().join(format!("rap_scan_order_{}", std::process::id()));
+        if dir.exists() {
+            fs::remove_dir_all(&dir).expect("тестовая папка не удалилась");
+        }
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("aaa.mp3"), b"x").unwrap();
+        fs::create_dir(dir.join("zzz")).unwrap();
+
+        let entries = scan_dir(&dir).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["zzz", "aaa.mp3"]);
+
+        // файл с широким именем и юникодом не перевирается
+        fs::write(dir.join("Тихий Звук — 01.mp3"), b"x").unwrap();
+        let entries = scan_dir(&dir).unwrap();
+        assert!(entries.iter().any(|e| e.name == "Тихий Звук — 01.mp3"));
+        fs::remove_dir_all(&dir).expect("тестовая папка не удалилась");
+    }
+
+    // Верхний регистр расширения в файловой системе — всё равно аудио.
+    #[test]
+    fn scan_dir_uppercase_extension() {
+        let dir = std::env::temp_dir().join(format!("rap_scan_case_{}", std::process::id()));
+        if dir.exists() {
+            fs::remove_dir_all(&dir).expect("тестовая папка не удалилась");
+        }
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("track.MP3"), b"x").unwrap();
+        fs::write(dir.join("arch.FLAC"), b"x").unwrap();
+
+        let entries = scan_dir(&dir).unwrap();
+        assert_eq!(entries.len(), 2);
+
+        fs::remove_dir_all(&dir).expect("тестовая папка не удалилась");
+    }
+
     #[test]
     fn scan_empty_dir() {
         let dir = std::env::temp_dir().join(format!("rap_scan_empty_{}", std::process::id()));
@@ -104,5 +160,14 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         assert!(scan_dir(&dir).unwrap().is_empty());
         fs::remove_dir_all(&dir).expect("тестовая папка не удалилась");
+    }
+
+    // Отсутствующая папка — результат io::Error, не паника и не пустой список.
+    #[test]
+    fn scan_missing_dir_is_error() {
+        let ghost = std::env::temp_dir()
+            .join(format!("rap_scan_missing_{}", std::process::id()))
+            .join("внутри");
+        assert!(scan_dir(&ghost).is_err());
     }
 }

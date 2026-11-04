@@ -1,6 +1,6 @@
 [package]
 name = "rap-tui"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 
 [dependencies]
@@ -10,3 +10,5 @@ anyhow.workspace = true
 crossterm = "0.29.0"
 rap-engine = { path = "../lib/rap-engine" }
 rap-store = { path = "../lib/rap-store" }
+rap-i18n = { path = "../lib/rap-i18n" }
+rap-core = { path = "../lib/rap-core" }

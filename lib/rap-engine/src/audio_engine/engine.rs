@@ -166,38 +166,44 @@ pub struct AudioEngine {
 }
 
 impl AudioEngine {
-    pub fn new() -> Self {
+    // Создаёт движок. Ошибки устройства/аудиовыхода возвращаются наружу,
+    // а не паникуют: вызывающий может показать их пользователю.
+    // Открытие аудиоустройства — блокирующая операция, поэтому оно
+    // выполняется синхронно здесь, а не внутри задачи.
+    pub fn new() -> anyhow::Result<Self> {
         let (cmd_tx, cmd_rx) = tokio_mpsc::channel::<AudioCmd>(64);
         let (status_tx, status_rx) = watch::channel(EngineStatus::default());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+        let host = rodio::cpal::default_host();
+        let device = host
+            .default_output_device()
+            .context("аудиоустройство вывода не найдено")?;
+
+        let mut stream = DeviceSinkBuilder::from_device(device)
+            .context("не удалось создать конструктор аудиопотока")?
+            .with_sample_rate(NonZero::new(48000).unwrap())
+            .open_sink_or_fallback()
+            .map_err(|e| anyhow!("не удалось открыть аудиовыход: {e}"))?;
+
+        stream.log_on_drop(false);
+
+        let player = Player::connect_new(stream.mixer());
+
         let task_handle = tokio::spawn(async move {
-            let host = rodio::cpal::default_host();
-            let device = host
-                .default_output_device()
-                .expect("No output device found.");
-
-            let mut stream = DeviceSinkBuilder::from_device(device)
-                .expect("Failed to create SinkBuilder")
-                .with_sample_rate(NonZero::new(48000).unwrap())
-                .open_sink_or_fallback()
-                .expect("System Error: Failed to open audio sink.");
-
-            stream.log_on_drop(false);
-
-            let player = Player::connect_new(stream.mixer());
-
             if let Err(e) = engine_loop(cmd_rx, status_tx, shutdown_rx, player).await {
                 eprintln!("движок остановлен с ошибкой: {e}");
             }
+            // stream удерживается задачей; умирает вместе с ней
+            drop(stream);
         });
 
-        Self {
+        Ok(Self {
             cmd_tx,
             status_rx,
             shutdown_tx,
             task_handle: Some(task_handle),
-        }
+        })
     }
 
     // --- ПУБЛИЧНЫЕ МЕТОДЫ ---
@@ -340,5 +346,26 @@ mod tests {
             assert!(v >= prev - 1e-9);
             prev = v;
         }
+    }
+
+    // Вход вне 0..1 зажимается, а не выдаёт ерунду.
+    #[test]
+    fn volume_to_gain_clamps_out_of_range() {
+        let one = volume_to_gain(1.0);
+        assert_eq!(volume_to_gain(5.0), one);
+        assert_eq!(volume_to_gain(999.0), one);
+        assert_eq!(volume_to_gain(0.0), 0.0);
+        assert_eq!(volume_to_gain(-1.0), 0.0);
+        assert_eq!(volume_to_gain(f32::INFINITY), one);
+    }
+
+    // Крайние цели должны быть достижимы точно: 0% и 100% громкости UI
+    // обязаны давать 0 и 1 gain, иначе «выключить» звук не получится.
+    #[test]
+    fn gain_extremes() {
+        assert_eq!(volume_to_gain(0.0), 0.0);
+        assert!((volume_to_gain(1.0) - 1.0).abs() < 1e-6);
+        assert_eq!(gain_to_volume(volume_to_gain(0.0)), 0.0);
+        assert!((gain_to_volume(volume_to_gain(1.0)) - 1.0).abs() < 1e-6);
     }
 }

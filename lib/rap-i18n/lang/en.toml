@@ -1,0 +1,22 @@
+# English localization.
+#
+# Format: TOML, `key = "text"`. Placeholders available in the text:
+# {path} — path, {vol} — volume, {err} — error message.
+# To make your own translation: copy this file, rename it to
+# `lang_<code>.toml`, translate and put it into `$XDG_CONFIG_HOME/rap/lang/`,
+# next to the executable or into the current folder.
+
+# --- Startup errors ---
+error_bad_path = "Folder not found: {path}"
+error_is_file = "The given path is a file, a folder is required"
+error_raw_mode = "Failed to switch the terminal to raw mode"
+error_alt_screen_enter = "Failed to enter the alternate screen: {err}"
+error_alt_screen_leave = "Failed to leave the alternate screen: {err}"
+render_error = "Render error: {err}"
+
+# --- Interface ---
+header = "Folder: {path}"
+empty_dir = "Empty"
+now_playing = "Now playing: "
+paused = " (paused)"
+volume = "Volume: {vol}%"

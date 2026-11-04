@@ -1,0 +1,326 @@
+//! Локализация: строки интерфейса из TOML-файлов.
+//!
+//! Встроенные переводы (`lang/ru.toml`, `lang/en.toml`) компилируются в
+//! крейт (`include_str!`). Поверх них применяется пользовательский файл
+//! `lang_<код>.toml`, если он найден в `$XDG_CONFIG_HOME/rap/lang/`,
+//! рядом с исполняемым файлом или в текущей папке: ключи из файла
+//! заменяют встроенные, отсутствующие — остаются дефолтными.
+
+use std::path::PathBuf;
+
+// Встроенные переводы: код языка → содержимое TOML.
+const EMBEDDED: [(&str, &str); 2] = [
+    ("ru", include_str!("../lang/ru.toml")),
+    ("en", include_str!("../lang/en.toml")),
+];
+
+// Все тексты интерфейса.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Strings {
+    // --- Ошибки запуска ---
+    pub error_bad_path: String,
+    pub error_is_file: String,
+    pub error_raw_mode: String,
+    pub error_alt_screen_enter: String,
+    pub error_alt_screen_leave: String,
+    pub render_error: String,
+
+    // --- Интерфейс ---
+    pub header: String,
+    pub empty_dir: String,
+    pub now_playing: String,
+    pub paused: String,
+    pub volume: String,
+}
+
+impl Default for Strings {
+    fn default() -> Self {
+        Self {
+            error_bad_path: "Папка не найдена: {path}".into(),
+            error_is_file: "Указанный путь — это файл, нужна папка".into(),
+            error_raw_mode: "Не удалось переключить терминал в raw mode".into(),
+            error_alt_screen_enter: "Не удалось включить альтернативный экран: {err}".into(),
+            error_alt_screen_leave: "Не удалось выключить альтернативный экран: {err}".into(),
+            render_error: "Ошибка отрисовки: {err}".into(),
+            header: "Папка: {path}".into(),
+            empty_dir: "Пусто".into(),
+            now_playing: "Сейчас играет: ".into(),
+            paused: " (пауза)".into(),
+            volume: "Громкость: {vol}%".into(),
+        }
+    }
+}
+
+impl Strings {
+    // Загружает перевод для кода языка.
+    // База — встроенный перевод для кода (если есть), затем поверх
+    // применяется пользовательский файл, если он найден.
+    pub fn load(lang: &str) -> Self {
+        let mut s = Self::embedded(lang).unwrap_or_default();
+        if let Some(path) = find_lang_file(lang) {
+            s.merge_from_file(&path);
+        }
+        s
+    }
+
+    // Встроенный перевод для кода языка (парсится в момент загрузки).
+    fn embedded(lang: &str) -> Option<Self> {
+        let content = EMBEDDED
+            .iter()
+            .find(|(code, _)| code.eq_ignore_ascii_case(lang))
+            .map(|(_, content)| *content)?;
+        let mut s = Self::default();
+        s.merge(content);
+        Some(s)
+    }
+
+    // Применяет ключи из файла поверх текущих значений.
+    fn merge_from_file(&mut self, path: &PathBuf) {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            self.merge(&content);
+        }
+    }
+
+    // Разбирает TOML и применяет найденные ключи.
+    fn merge(&mut self, content: &str) {
+        let Ok(table) = content.parse::<toml::Table>() else {
+            return;
+        };
+        for (key, value) in table {
+            let Some(value) = value.as_str() else {
+                continue;
+            };
+            self.apply(&key, value);
+        }
+    }
+
+    fn apply(&mut self, key: &str, value: &str) {
+        match key {
+            "error_bad_path" => self.error_bad_path = value.into(),
+            "error_is_file" => self.error_is_file = value.into(),
+            "error_raw_mode" => self.error_raw_mode = value.into(),
+            "error_alt_screen_enter" => self.error_alt_screen_enter = value.into(),
+            "error_alt_screen_leave" => self.error_alt_screen_leave = value.into(),
+            "render_error" => self.render_error = value.into(),
+            "header" => self.header = value.into(),
+            "empty_dir" => self.empty_dir = value.into(),
+            "now_playing" => self.now_playing = value.into(),
+            "paused" => self.paused = value.into(),
+            "volume" => self.volume = value.into(),
+            _ => {}
+        }
+    }
+
+    pub fn error_bad_path_with(&self, path: &str) -> String {
+        self.error_bad_path.replace("{path}", path)
+    }
+
+    pub fn error_alt_screen_enter_with(&self, err: &str) -> String {
+        self.error_alt_screen_enter.replace("{err}", err)
+    }
+
+    pub fn error_alt_screen_leave_with(&self, err: &str) -> String {
+        self.error_alt_screen_leave.replace("{err}", err)
+    }
+
+    pub fn header_with(&self, path: &str) -> String {
+        self.header.replace("{path}", path)
+    }
+
+    pub fn volume_with(&self, volume_pct: u32) -> String {
+        self.volume.replace("{vol}", &volume_pct.to_string())
+    }
+}
+
+// Ищет `lang_<код>.toml`: в `$XDG_CONFIG_HOME/rap/lang/`, затем рядом с
+// исполняемым файлом, затем в текущей папке.
+fn find_lang_file(lang: &str) -> Option<PathBuf> {
+    let file = format!("lang_{lang}.toml");
+
+    if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
+        let p = PathBuf::from(config).join("rap").join("lang").join(&file);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let p = exe.parent()?.join(&file);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let p = std::env::current_dir().ok()?.join(&file);
+    if p.exists() { Some(p) } else { None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Уникальная тестовая папка: чтобы тесты не путались друг с другом
+    // и не залипали на мусоре от прошлых запусков.
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join("rap_i18n_tests").join(format!(
+            "{}_{}",
+            name,
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("тестовая папка не создалась");
+        dir
+    }
+
+    // --- Встроенные переводы ---
+
+    // Дефолты обязаны совпадать со встроенным ru.toml: если правили
+    // ru.toml, но забыли Default — тест поймает рассинхрон.
+    #[test]
+    fn defaults_match_embedded_ru() {
+        assert_eq!(Strings::load("ru"), Strings::default());
+    }
+
+    #[test]
+    fn embedded_ru_all_fields_filled_and_placeholders_intact() {
+        let s = Strings::load("ru");
+        assert!(s.header.contains("{path}"));
+        assert!(s.error_bad_path.contains("{path}"));
+        assert!(s.error_alt_screen_enter.contains("{err}"));
+        assert!(s.error_alt_screen_leave.contains("{err}"));
+        assert!(s.volume.contains("{vol}"));
+        assert!(!s.empty_dir.is_empty());
+        assert!(!s.now_playing.is_empty());
+        // paused тут не пустой, но это свойство конкретного перевода → без assert
+    }
+
+    #[test]
+    fn embedded_en_is_full_translation() {
+        let s = Strings::load("en");
+        // Английский — реальный другой перевод, а не копия дефолтов
+        assert_ne!(s, Strings::default());
+        assert!(s.header.contains("Folder"));
+        assert!(s.empty_dir.contains("Empty"));
+        assert!(s.volume.contains("{vol}"));
+    }
+
+    #[test]
+    fn lang_code_case_insensitive() {
+        assert_eq!(Strings::load("RU"), Strings::load("ru"));
+        assert_eq!(Strings::load("EN"), Strings::load("en"));
+    }
+
+    #[test]
+    fn unknown_lang_falls_back_to_defaults() {
+        assert_eq!(Strings::load("zz"), Strings::default());
+        assert_eq!(Strings::load(""), Strings::default());
+    }
+
+    // --- Пользовательский файл поверх встроенного ---
+
+    // Частичный override на иностранной базе: заменяет только указанные
+    // ключи, а остальное берётся ИЗ ВСТРОЕННОГО перевода (не из дефолтов).
+    #[test]
+    fn partial_override_keeps_base_language() {
+        let dir = test_dir("partial");
+        let file = dir.join("lang_test.toml");
+        std::fs::write(
+            &file,
+            "now_playing = \"Playing:\"\nunknown_key = \"ignored\"\n",
+        )
+        .unwrap();
+
+        let mut s = Strings::load("en");
+        s.merge_from_file(&file);
+        assert_eq!(s.now_playing, "Playing:");
+        // не тронутые ключи — из встроенного английского
+        assert!(s.header.contains("Folder"));
+        assert!(s.empty_dir.contains("Empty"));
+        std::fs::remove_dir_all(&dir).expect("тестовая папка не удалилась");
+    }
+
+    #[test]
+    fn override_replaces_placeholder_text() {
+        let dir = test_dir("placeholder");
+        let file = dir.join("lang_test.toml");
+        std::fs::write(
+            &file,
+            "header = \"Dir: {path}\"\nvolume = \"Loudness {vol}\"\n",
+        )
+        .unwrap();
+
+        let mut s = Strings::default();
+        s.merge_from_file(&file);
+        assert_eq!(s.header, "Dir: {path}");
+        assert_eq!(s.header_with("/m"), "Dir: /m");
+        assert_eq!(s.volume_with(7), "Loudness 7");
+        std::fs::remove_dir_all(&dir).expect("тестовая папка не удалилась");
+    }
+
+    // Не-строковые значения (числа, булевы, таблицы) молча игнорируются:
+    // в полях остаются дефолты.
+    #[test]
+    fn non_string_values_ignored() {
+        let mut s = Strings::default();
+        s.merge("header = 5\nvolume = true\nempty_dir = [1, 2]\n");
+        assert_eq!(s.header, Strings::default().header);
+        assert_eq!(s.volume, Strings::default().volume);
+        assert_eq!(s.empty_dir, Strings::default().empty_dir);
+    }
+
+    #[test]
+    fn bad_toml_ignored() {
+        let mut s = Strings::default();
+        s.merge("this is not toml <<<)");
+        assert_eq!(s, Strings::default());
+    }
+
+    #[test]
+    fn empty_file_no_change() {
+        let mut s = Strings::default();
+        s.merge("");
+        s.merge("\n\n   \n");
+        assert_eq!(s, Strings::default());
+    }
+
+    // Битый юникод: fs::read_to_string отвалится, merge не должен меняться.
+    #[test]
+    fn invalid_utf8_file_ignored() {
+        let dir = test_dir("utf8");
+        let file = dir.join("lang_bad.toml");
+        std::fs::write(&file, [0xFF, 0xFE, 0x00]).unwrap();
+
+        let mut s = Strings::default();
+        s.merge_from_file(&file);
+        assert_eq!(s, Strings::default());
+        std::fs::remove_dir_all(&dir).expect("тестовая папка не удалилась");
+    }
+
+    // Отсутствующего файла не существует — ничего не меняется.
+    #[test]
+    fn missing_file_no_change() {
+        let mut s = Strings::default();
+        let ghost = test_dir("missing").join("no_such_file.toml");
+        s.merge_from_file(&ghost);
+        assert_eq!(s, Strings::default());
+    }
+
+    // --- Форматтеры ---
+
+    #[test]
+    fn format_helpers() {
+        let s = Strings::default();
+        assert_eq!(s.volume_with(42), s.volume.replace("{vol}", "42"));
+        assert!(s.error_bad_path_with("/x").contains("/x"));
+        assert!(s.error_alt_screen_enter_with("boom").contains("boom"));
+        assert!(s.error_alt_screen_leave_with("boom").contains("boom"));
+        assert_eq!(
+            s.header_with("/tmp/music"),
+            s.header.replace("{path}", "/tmp/music")
+        );
+    }
+
+    #[test]
+    fn format_helpers_zero_volume() {
+        let s = Strings::default();
+        assert_eq!(s.volume_with(0), s.volume.replace("{vol}", "0"));
+        assert_eq!(s.volume_with(100), s.volume.replace("{vol}", "100"));
+    }
+}
