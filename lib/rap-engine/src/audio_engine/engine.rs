@@ -30,6 +30,10 @@ struct Playback {
     next_frame: Vec<f32>,
     next_frame_valid: bool,
     finished: bool,
+    // Буферы переиспользуются между кадрами: в аудиопотоке нельзя
+    // выделять память на каждый сэмпл.
+    out_frame: Vec<f32>,
+    src_frame: Vec<f32>,
 }
 
 impl Playback {
@@ -46,6 +50,8 @@ impl Playback {
             next_frame: Vec::new(),
             next_frame_valid: false,
             finished: true,
+            out_frame: Vec::new(),
+            src_frame: Vec::new(),
         }
     }
 
@@ -54,8 +60,14 @@ impl Playback {
         self.source_channels = source.channels().max(1);
         self.pos_frames = 0;
         self.resample_frac = 0.0;
-        self.last_frame = vec![0.0; self.source_channels as usize];
-        self.next_frame = vec![0.0; self.source_channels as usize];
+        self.last_frame.clear();
+        self.last_frame.resize(self.source_channels as usize, 0.0);
+        self.next_frame.clear();
+        self.next_frame.resize(self.source_channels as usize, 0.0);
+        self.out_frame.clear();
+        self.out_frame.resize(self.source_channels as usize, 0.0);
+        self.src_frame.clear();
+        self.src_frame.reserve(self.source_channels as usize);
         self.next_frame_valid = false;
         self.finished = false;
         self.source = Some(source);
@@ -71,9 +83,11 @@ impl Playback {
     }
 
     fn prime_resampler(&mut self) {
-        if let Some(frame) = self.read_source_frame() {
-            self.last_frame = frame.clone();
-            self.next_frame = frame;
+        if self.read_source_frame() {
+            self.last_frame.clear();
+            self.last_frame.extend_from_slice(&self.src_frame);
+            self.next_frame.clear();
+            self.next_frame.extend_from_slice(&self.src_frame);
             self.next_frame_valid = true;
         } else {
             self.finished = true;
@@ -81,15 +95,21 @@ impl Playback {
         }
     }
 
-    fn read_source_frame(&mut self) -> Option<Vec<f32>> {
-        let src = self.source.as_mut()?;
+    // Читает один кадр в переиспользуемый буфер. Больше не выделяет Vec
+    // на каждый вызов — это место было главным пожирателем памяти.
+    fn read_source_frame(&mut self) -> bool {
+        let Some(src) = self.source.as_mut() else {
+            return false;
+        };
         let ch = self.source_channels as usize;
-        let mut frame = Vec::with_capacity(ch);
+        self.src_frame.clear();
         for _ in 0..ch {
-            let s = src.next_sample()?;
-            frame.push(s);
+            let Some(sample) = src.next_sample() else {
+                return false;
+            };
+            self.src_frame.push(sample);
         }
-        Some(frame)
+        true
     }
 
     fn output_position(&self, out_rate: u32) -> Duration {
@@ -104,6 +124,8 @@ impl Playback {
     fn fill_output(&mut self, data: &mut [f32], out_rate: u32, out_channels: u16) {
         let out_ch = out_channels.max(1) as usize;
         let frames = data.len() / out_ch;
+        // Копируем до вызова next_output_frame: тот заимствует self.
+        let gain = self.gain;
         for i in 0..frames {
             let sample_frame = if self.paused || self.finished || self.source.is_none() {
                 None
@@ -115,7 +137,7 @@ impl Playback {
                 let v = match &sample_frame {
                     Some(frame) => {
                         let src_c = if c < frame.len() { c } else { 0 };
-                        frame[src_c] * self.gain
+                        frame[src_c] * gain
                     }
                     None => 0.0,
                 };
@@ -127,7 +149,7 @@ impl Playback {
         }
     }
 
-    fn next_output_frame(&mut self, out_rate: u32) -> Option<Vec<f32>> {
+    fn next_output_frame(&mut self, out_rate: u32) -> Option<&[f32]> {
         if !self.next_frame_valid {
             self.finished = true;
             return None;
@@ -138,30 +160,33 @@ impl Playback {
         let step = src_rate / out_rate_f;
         let ch = self.source_channels as usize;
         let frac = self.resample_frac;
-        let mut frame = vec![0.0f32; ch];
-        for (c, sample) in frame.iter_mut().enumerate().take(ch) {
+        self.out_frame.clear();
+        for c in 0..ch {
             let a = self.last_frame.get(c).copied().unwrap_or(0.0);
             let b = self.next_frame.get(c).copied().unwrap_or(a);
-            *sample = a + (b - a) * frac as f32;
+            self.out_frame.push(a + (b - a) * frac as f32);
         }
 
         self.resample_frac += step;
         while self.resample_frac >= 1.0 {
             self.resample_frac -= 1.0;
             self.pos_frames = self.pos_frames.saturating_add(1);
-            self.last_frame = std::mem::take(&mut self.next_frame);
-            if let Some(next) = self.read_source_frame() {
-                self.next_frame = next;
+            // Меняем уже выделенные буферы местами, без take + нового Vec.
+            std::mem::swap(&mut self.last_frame, &mut self.next_frame);
+            if self.read_source_frame() {
+                self.next_frame.clear();
+                self.next_frame.extend_from_slice(&self.src_frame);
                 self.next_frame_valid = true;
             } else {
-                self.next_frame = vec![0.0; ch];
+                self.next_frame.clear();
+                self.next_frame.resize(ch, 0.0);
                 self.next_frame_valid = false;
                 self.finished = true;
                 break;
             }
         }
 
-        Some(frame)
+        Some(&self.out_frame)
     }
 
     fn try_seek(&mut self, pos: Duration) -> anyhow::Result<()> {
