@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Context;
+use anyhow::{Context, anyhow};
 use serde::{Deserialize, Deserializer, Serialize};
 
 // Клавиша в конфиге: либо имя (`Up`, `Space`, `Enter`), либо символ
@@ -54,7 +54,7 @@ impl Key {
             "backspace" => "Backspace",
             "left" => "Left",
             "right" => "Right",
-            "esc" | "escape" => "Escape",
+            "esc" | "escape" => "Esc",
             "tab" => "Tab",
             " " | "space" => "Space",
             _ => {
@@ -171,8 +171,13 @@ pub fn load_config() -> anyhow::Result<Config> {
 }
 
 pub fn load_config_at(path: &Path) -> anyhow::Result<Config> {
-    if !path.exists() {
-        return Ok(Config::default());
+    // `exists()` прячет ошибки stat (нет прав, битый путь): только
+    // отсутствие файла — повод для дефолтов, остальное — ошибка.
+    if let Err(e) = std::fs::metadata(path) {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return Ok(Config::default());
+        }
+        return Err(anyhow!(e).context(format!("не удалось проверить конфиг {}", path.display())));
     }
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("не удалось прочитать конфиг {}", path.display()))?;
@@ -217,6 +222,9 @@ mod tests {
         assert_eq!(Key::parse("Char(ж)"), Some(Key::char('ж')));
         assert_eq!(Key::parse("Space"), Some(Key::char(' ')));
         assert_eq!(Key::parse("Enter"), Some(Key::named("Enter")));
+        assert_eq!(Key::parse("Esc"), Some(Key::named("Esc")));
+        assert_eq!(Key::parse("esc"), Some(Key::named("Esc")));
+        assert_eq!(Key::parse("Escape"), Some(Key::named("Esc")));
         assert_eq!(Key::parse("  up  "), Some(Key::named("Up")));
         assert_eq!(Key::parse("Char(ab)"), None);
         assert_eq!(Key::parse("zzz"), None);
@@ -245,10 +253,55 @@ mod tests {
     }
 
     #[test]
+    fn escape_aliases_work_in_config() {
+        let path = config_dir("escape_alias");
+        std::fs::write(&path, "[keys]\nquit = [\"Escape\", \"esc\"]\n").unwrap();
+        let config = load_config_at(&path).unwrap();
+        let esc = Key::parse("Esc").expect("Esc должен разбираться");
+        assert_eq!(config.keys.action(&esc), Some(Action::Quit));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn named_aliases_and_char_forms() {
+        assert_eq!(Key::parse("return"), Some(Key::named("Enter")));
+        assert_eq!(Key::parse("space"), Some(Key::char(' ')));
+        assert_eq!(Key::parse("Char( )"), Some(Key::char(' ')));
+        assert_eq!(Key::parse("Char(ы)"), Some(Key::char('ы')));
+        assert_eq!(Key::parse("Tab"), Some(Key::named("Tab")));
+        assert_eq!(Key::parse("Char()"), None);
+    }
+
+    #[test]
+    fn unknown_key_in_file_is_error() {
+        let path = config_dir("unknown_key");
+        std::fs::write(&path, "[keys]\nquit = [\"not-a-key\"]\n").unwrap();
+        assert!(load_config_at(&path).is_err());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn broken_toml_is_error() {
         let path = config_dir("broken");
         std::fs::write(&path, "[keys\nquit = ???").unwrap();
         assert!(load_config_at(&path).is_err());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn directory_instead_of_file_is_error() {
+        let path = config_dir("directory");
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(load_config_at(&path).is_err());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn duplicate_binding_uses_first_action() {
+        let path = config_dir("duplicate");
+        std::fs::write(&path, "[keys]\nup = [\"x\"]\nquit = [\"x\"]\n").unwrap();
+        let config = load_config_at(&path).unwrap();
+        assert_eq!(config.keys.action(&Key::char('x')), Some(Action::Up));
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }
