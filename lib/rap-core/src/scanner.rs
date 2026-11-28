@@ -26,14 +26,10 @@ pub fn is_audio(name: &str) -> bool {
 pub fn scan_dir(dir: &Path) -> std::io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for item in fs::read_dir(dir)? {
-        let item = match item {
-            Ok(i) => i,
-            Err(_) => continue,
-        };
-        let file_type = match item.file_type() {
-            Ok(t) => t,
-            Err(_) => continue,
-        };
+        // Ошибку отдельной записи нельзя проглотить: иначе файл тихо
+        // исчезнет из списка, и пользователь не узнает, почему его нет.
+        let item = item?;
+        let file_type = item.file_type()?;
         let is_dir = file_type.is_dir();
         let name = item.file_name().to_string_lossy().into_owned();
         if !is_dir && !is_audio(&name) {
@@ -169,5 +165,13 @@ mod tests {
             .join(format!("rap_scan_missing_{}", std::process::id()))
             .join("внутри");
         assert!(scan_dir(&ghost).is_err());
+    }
+
+    #[test]
+    fn scan_file_path_is_error() {
+        let file = std::env::temp_dir().join(format!("rap_scan_file_{}.mp3", std::process::id()));
+        fs::write(&file, b"x").unwrap();
+        assert!(scan_dir(&file).is_err());
+        fs::remove_file(&file).unwrap();
     }
 }
