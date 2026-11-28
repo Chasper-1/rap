@@ -42,8 +42,14 @@ pub struct TrackMeta {
 // с причиной (открытие, probe, отсутствие аудиодорожки), чтобы вызывающий
 // мог показать её, а не гадать, почему метаданные пустые.
 pub fn probe_metadata(path: &Path) -> anyhow::Result<TrackMeta> {
-    let file =
-        File::open(path).with_context(|| format!("не удалось открыть файл {}", path.display()))?;
+    let file = File::open(path).map_err(|e| {
+        let reason = match e.kind() {
+            io::ErrorKind::NotFound => "файл не найден, проверьте путь",
+            io::ErrorKind::PermissionDenied => "нет прав на чтение",
+            _ => return anyhow!("{}: {}", path.display(), e),
+        };
+        anyhow!("{}: {}", path.display(), reason)
+    })?;
     let size = file.metadata().ok().map(|m| m.len());
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
@@ -403,7 +409,7 @@ mod tests {
         assert_eq!(probe_duration(path), None);
         let error = probe_metadata(path).expect_err("отсутствующий файл — ошибка");
         let message = format!("{error:#}");
-        assert!(message.contains("не удалось открыть файл"), "{message}");
+        assert!(message.contains("файл не найден"), "{message}");
         assert!(message.contains("definitely_missing.mp3"), "{message}");
     }
 
@@ -582,7 +588,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let missing = dir.join("missing.wav");
         let err = probe_duration_result(&missing).expect_err("отсутствующий файл — ошибка");
-        assert!(format!("{err:#}").contains("не удалось открыть файл"));
+        assert!(format!("{err:#}").contains("файл не найден"));
         assert_eq!(probe_duration(&missing), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
