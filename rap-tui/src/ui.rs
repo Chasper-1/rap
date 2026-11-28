@@ -75,9 +75,15 @@ pub struct RenderState<'a> {
 }
 
 // Рисует весь экран: заголовок, список, строку трека, ошибку, полоску.
-pub fn render<W: Write>(out: &mut W, strings: &Strings, state: &RenderState<'_>) -> io::Result<()> {
-    let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
-    let (w, h) = (w as usize, h as usize);
+// Размер терминала передаёт вызывающий: если его не удалось получить,
+// это ошибка, а не тихая подмена геометрии кадра.
+pub fn render<W: Write>(
+    out: &mut W,
+    strings: &Strings,
+    state: &RenderState<'_>,
+    size: (u16, u16),
+) -> io::Result<()> {
+    let (w, h) = (size.0 as usize, size.1 as usize);
     // Минус заголовок, строка трека, строка ошибки и полоска.
     let list_h = h.saturating_sub(4);
 
@@ -169,6 +175,7 @@ pub fn render<W: Write>(out: &mut W, strings: &Strings, state: &RenderState<'_>)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn progress_zero() {
@@ -232,5 +239,119 @@ mod tests {
     fn time_hours() {
         assert_eq!(format_time(3600), "1:00:00");
         assert_eq!(format_time(3661), "1:01:01");
+    }
+
+    fn entry(name: &str, is_dir: bool) -> Entry {
+        Entry {
+            name: name.to_owned(),
+            path: PathBuf::from(name),
+            is_dir,
+        }
+    }
+
+    #[test]
+    fn render_shows_header_entries_track_and_pause() {
+        let strings = Strings::default();
+        let entries = [entry("sub", true), entry("song.flac", false)];
+        let state = RenderState {
+            path: "/music",
+            entries: &entries,
+            selected: 1,
+            track_name: Some("song.flac"),
+            paused: true,
+            progress: 0.5,
+            volume: 0.42,
+            cur_secs: 65,
+            duration_secs: Some(203),
+            error: None,
+        };
+        let mut out = Vec::new();
+        render(&mut out, &strings, &state, (80, 24)).expect("отрисовка не должна падать");
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("Папка: /music"));
+        assert!(text.contains("sub/"));
+        // Выделенная строка обёрнута в reverse video.
+        assert!(text.contains("\u{1b}[7msong.flac\u{1b}[0m"));
+        assert!(text.contains("Сейчас играет: song.flac (пауза)"));
+        assert!(text.contains("Громкость: 42%"));
+        assert!(text.contains("01:05/03:23"));
+        assert!(text.contains('['));
+        assert!(text.contains(']'));
+    }
+
+    #[test]
+    fn render_empty_dir_without_track_and_with_error() {
+        let strings = Strings::default();
+        let state = RenderState {
+            path: "/empty",
+            entries: &[],
+            selected: 0,
+            track_name: None,
+            paused: false,
+            progress: 0.0,
+            volume: 1.0,
+            cur_secs: 0,
+            duration_secs: None,
+            error: Some("не удалось открыть файл"),
+        };
+        let mut out = Vec::new();
+        render(&mut out, &strings, &state, (80, 24)).expect("отрисовка не должна падать");
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("Папка: /empty"));
+        assert!(text.contains("\u{1b}[7mПусто\u{1b}[0m"));
+        assert!(text.contains("Громкость: 100%"));
+        assert!(text.contains("\u{1b}[7mОшибка: не удалось открыть файл\u{1b}[0m"));
+        assert!(!text.contains("Сейчас играет"));
+    }
+
+    #[test]
+    fn render_track_without_duration_shows_only_elapsed() {
+        let strings = Strings::default();
+        let state = RenderState {
+            path: "/music",
+            entries: &[],
+            selected: 0,
+            track_name: Some("live.ogg"),
+            paused: false,
+            progress: 0.0,
+            volume: 0.0,
+            cur_secs: 12,
+            duration_secs: None,
+            error: None,
+        };
+        let mut out = Vec::new();
+        render(&mut out, &strings, &state, (80, 24)).expect("отрисовка не должна падать");
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("Сейчас играет: live.ogg |  Громкость: 0%  |  00:12"));
+    }
+
+    // Ошибка записи в выходной поток не должна теряться.
+    #[test]
+    fn render_propagates_io_error() {
+        struct FailWriter;
+        impl Write for FailWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed"))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let state = RenderState {
+            path: "/music",
+            entries: &[],
+            selected: 0,
+            track_name: None,
+            paused: false,
+            progress: 0.0,
+            volume: 1.0,
+            cur_secs: 0,
+            duration_secs: None,
+            error: None,
+        };
+        let mut out = FailWriter;
+        assert!(render(&mut out, &Strings::default(), &state, (80, 24)).is_err());
     }
 }
