@@ -6,7 +6,7 @@
 //! рядом с исполняемым файлом или в текущей папке: ключи из файла
 //! заменяют встроенные, отсутствующие — остаются дефолтными.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 // Встроенные переводы: код языка → содержимое TOML.
 const EMBEDDED: [(&str, &str); 2] = [
@@ -40,7 +40,7 @@ impl Default for Strings {
         Self {
             error_bad_path: "Папка не найдена: {path}".into(),
             error_is_file: "Указанный путь — это файл, нужна папка".into(),
-            error_raw_mode: "Не удалось переключить терминал в raw mode".into(),
+            error_raw_mode: "Не удалось переключить терминал в raw mode: {err}".into(),
             error_alt_screen_enter: "Не удалось включить альтернативный экран: {err}".into(),
             error_alt_screen_leave: "Не удалось выключить альтернативный экран: {err}".into(),
             render_error: "Ошибка отрисовки: {err}".into(),
@@ -60,11 +60,18 @@ impl Strings {
     // База — встроенный перевод для кода (если есть), затем поверх
     // применяется пользовательский файл, если он найден.
     pub fn load(lang: &str) -> Self {
+        Self::load_with_error(lang).0
+    }
+
+    // То же, но с причиной, по которой пользовательский файл не применился.
+    // Нечитаемый/битый файл не роняет приложение, но диагностика не теряется.
+    pub fn load_with_error(lang: &str) -> (Self, Option<String>) {
         let mut s = Self::embedded(lang).unwrap_or_default();
-        if let Some(path) = find_lang_file(lang) {
-            s.merge_from_file(&path);
-        }
-        s
+        let error = match find_lang_file(lang) {
+            Some(path) => s.merge_file(&path),
+            None => None,
+        };
+        (s, error)
     }
 
     // Встроенный перевод для кода языка (парсится в момент загрузки).
@@ -79,10 +86,29 @@ impl Strings {
     }
 
     // Применяет ключи из файла поверх текущих значений.
-    fn merge_from_file(&mut self, path: &PathBuf) {
-        if let Ok(content) = std::fs::read_to_string(path) {
-            self.merge(&content);
+    // Причина, по которой файл не применился, возвращается наружу.
+    fn merge_file(&mut self, path: &Path) -> Option<String> {
+        let content = match std::fs::read_to_string(path) {
+            Ok(c) => c,
+            Err(e) => {
+                return Some(format!(
+                    "не удалось прочитать файл перевода {}: {e}",
+                    path.display()
+                ));
+            }
+        };
+        let table = match content.parse::<toml::Table>() {
+            Ok(t) => t,
+            Err(e) => {
+                return Some(format!("ошибка в файле перевода {}: {e}", path.display()));
+            }
+        };
+        for (key, value) in table {
+            if let Some(value) = value.as_str() {
+                self.apply(&key, value);
+            }
         }
+        None
     }
 
     // Разбирает TOML и применяет найденные ключи.
@@ -121,6 +147,10 @@ impl Strings {
         self.error_bad_path.replace("{path}", path)
     }
 
+    pub fn error_raw_mode_with(&self, err: &str) -> String {
+        self.error_raw_mode.replace("{err}", err)
+    }
+
     pub fn error_alt_screen_enter_with(&self, err: &str) -> String {
         self.error_alt_screen_enter.replace("{err}", err)
     }
@@ -131,6 +161,10 @@ impl Strings {
 
     pub fn error_config_with(&self, err: &str) -> String {
         self.error_config.replace("{err}", err)
+    }
+
+    pub fn render_error_with(&self, err: &str) -> String {
+        self.render_error.replace("{err}", err)
     }
 
     pub fn error_line_with(&self, err: &str) -> String {
@@ -197,6 +231,7 @@ mod tests {
         let s = Strings::load("ru");
         assert!(s.header.contains("{path}"));
         assert!(s.error_bad_path.contains("{path}"));
+        assert!(s.error_raw_mode.contains("{err}"));
         assert!(s.error_alt_screen_enter.contains("{err}"));
         assert!(s.error_alt_screen_leave.contains("{err}"));
         assert!(s.error_config.contains("{err}"));
@@ -244,7 +279,7 @@ mod tests {
         .unwrap();
 
         let mut s = Strings::load("en");
-        s.merge_from_file(&file);
+        assert_eq!(s.merge_file(&file), None);
         assert_eq!(s.now_playing, "Playing:");
         // не тронутые ключи — из встроенного английского
         assert!(s.header.contains("Folder"));
@@ -263,7 +298,7 @@ mod tests {
         .unwrap();
 
         let mut s = Strings::default();
-        s.merge_from_file(&file);
+        assert_eq!(s.merge_file(&file), None);
         assert_eq!(s.header, "Dir: {path}");
         assert_eq!(s.header_with("/m"), "Dir: /m");
         assert_eq!(s.volume_with(7), "Loudness 7");
@@ -304,7 +339,23 @@ mod tests {
         std::fs::write(&file, [0xFF, 0xFE, 0x00]).unwrap();
 
         let mut s = Strings::default();
-        s.merge_from_file(&file);
+        let error = s.merge_file(&file).expect("причина должна быть видна");
+        assert!(error.contains("не удалось прочитать"), "{error}");
+        assert_eq!(s, Strings::default());
+        std::fs::remove_dir_all(&dir).expect("тестовая папка не удалилась");
+    }
+
+    #[test]
+    fn bad_toml_file_reports_reason() {
+        let dir = test_dir("bad_toml");
+        let file = dir.join("lang_bad.toml");
+        std::fs::write(&file, "this is not toml <<<").unwrap();
+
+        let mut s = Strings::default();
+        let error = s
+            .merge_file(&file)
+            .expect("битый TOML должен сообщить причину");
+        assert!(error.contains("ошибка в файле перевода"), "{error}");
         assert_eq!(s, Strings::default());
         std::fs::remove_dir_all(&dir).expect("тестовая папка не удалилась");
     }
@@ -314,7 +365,7 @@ mod tests {
     fn missing_file_no_change() {
         let mut s = Strings::default();
         let ghost = test_dir("missing").join("no_such_file.toml");
-        s.merge_from_file(&ghost);
+        assert!(s.merge_file(&ghost).is_some());
         assert_eq!(s, Strings::default());
     }
 
@@ -325,9 +376,13 @@ mod tests {
         let s = Strings::default();
         assert_eq!(s.volume_with(42), s.volume.replace("{vol}", "42"));
         assert!(s.error_bad_path_with("/x").contains("/x"));
+        assert!(s.error_raw_mode_with("boom").contains("boom"));
+        assert!(!s.error_raw_mode_with("boom").contains("{err}"));
         assert!(s.error_alt_screen_enter_with("boom").contains("boom"));
         assert!(s.error_alt_screen_leave_with("boom").contains("boom"));
         assert!(s.error_config_with("boom").contains("boom"));
+        assert!(s.render_error_with("boom").contains("boom"));
+        assert!(!s.render_error_with("boom").contains("{err}"));
         assert!(s.error_line_with("boom").contains("boom"));
         assert_eq!(
             s.header_with("/tmp/music"),

@@ -9,7 +9,7 @@
 # --- Ошибки запуска ---
 error_bad_path = "Папка не найдена: {path}"
 error_is_file = "Указанный путь — это файл, нужна папка"
-error_raw_mode = "Не удалось переключить терминал в raw mode"
+error_raw_mode = "Не удалось переключить терминал в raw mode: {err}"
 error_alt_screen_enter = "Не удалось включить альтернативный экран: {err}"
 error_alt_screen_leave = "Не удалось выключить альтернативный экран: {err}"
 render_error = "Ошибка отрисовки: {err}"
