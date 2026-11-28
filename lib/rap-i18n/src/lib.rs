@@ -26,6 +26,14 @@ pub struct Strings {
     pub render_error: String,
     pub error_config: String,
     pub error_line: String,
+    pub error_usage: String,
+    pub error_track_not_found: String,
+    pub error_load_track: String,
+    pub error_track_playback: String,
+    pub error_file_not_found: String,
+    pub error_file_permission: String,
+    pub error_file_is_dir: String,
+    pub error_file_io: String,
 
     // --- Интерфейс ---
     pub header: String,
@@ -46,6 +54,14 @@ impl Default for Strings {
             render_error: "Ошибка отрисовки: {err}".into(),
             error_config: "Ошибка конфига: {err}".into(),
             error_line: "Ошибка: {err}".into(),
+            error_usage: "Использование: rap <путь/к/аудиофайлу>".into(),
+            error_track_not_found: "Файл не найден: {path}".into(),
+            error_load_track: "Не удалось загрузить трек: {err}".into(),
+            error_track_playback: "Ошибки воспроизведения {path}: {err}".into(),
+            error_file_not_found: "{path}: файл не найден, проверьте путь".into(),
+            error_file_permission: "{path}: отказано в доступе".into(),
+            error_file_is_dir: "{path}: это каталог, а не аудиофайл".into(),
+            error_file_io: "{path}: ошибка ввода-вывода".into(),
             header: "Папка: {path}".into(),
             empty_dir: "Пусто".into(),
             now_playing: "Сейчас играет: ".into(),
@@ -134,6 +150,14 @@ impl Strings {
             "render_error" => self.render_error = value.into(),
             "error_config" => self.error_config = value.into(),
             "error_line" => self.error_line = value.into(),
+            "error_usage" => self.error_usage = value.into(),
+            "error_track_not_found" => self.error_track_not_found = value.into(),
+            "error_load_track" => self.error_load_track = value.into(),
+            "error_track_playback" => self.error_track_playback = value.into(),
+            "error_file_not_found" => self.error_file_not_found = value.into(),
+            "error_file_permission" => self.error_file_permission = value.into(),
+            "error_file_is_dir" => self.error_file_is_dir = value.into(),
+            "error_file_io" => self.error_file_io = value.into(),
             "header" => self.header = value.into(),
             "empty_dir" => self.empty_dir = value.into(),
             "now_playing" => self.now_playing = value.into(),
@@ -169,6 +193,36 @@ impl Strings {
 
     pub fn error_line_with(&self, err: &str) -> String {
         self.error_line.replace("{err}", err)
+    }
+
+    pub fn error_track_not_found_with(&self, path: &str) -> String {
+        self.error_track_not_found.replace("{path}", path)
+    }
+
+    pub fn error_load_track_with(&self, err: &str) -> String {
+        self.error_load_track.replace("{err}", err)
+    }
+
+    pub fn error_track_playback_with(&self, path: &str, err: &str) -> String {
+        self.error_track_playback
+            .replace("{path}", path)
+            .replace("{err}", err)
+    }
+
+    pub fn error_file_not_found_with(&self, path: &str) -> String {
+        self.error_file_not_found.replace("{path}", path)
+    }
+
+    pub fn error_file_permission_with(&self, path: &str) -> String {
+        self.error_file_permission.replace("{path}", path)
+    }
+
+    pub fn error_file_is_dir_with(&self, path: &str) -> String {
+        self.error_file_is_dir.replace("{path}", path)
+    }
+
+    pub fn error_file_io_with(&self, path: &str) -> String {
+        self.error_file_io.replace("{path}", path)
     }
 
     pub fn header_with(&self, path: &str) -> String {

@@ -15,6 +15,14 @@ error_alt_screen_leave = "Не удалось выключить альтерн�
 render_error = "Ошибка отрисовки: {err}"
 error_config = "Ошибка конфига: {err}"
 error_line = "Ошибка: {err}"
+error_usage = "Использование: rap <путь/к/аудиофайлу>"
+error_track_not_found = "Файл не найден: {path}"
+error_load_track = "Не удалось загрузить трек: {err}"
+error_track_playback = "Ошибки воспроизведения {path}: {err}"
+error_file_not_found = "{path}: файл не найден, проверьте путь"
+error_file_permission = "{path}: отказано в доступе"
+error_file_is_dir = "{path}: это каталог, а не аудиофайл"
+error_file_io = "{path}: ошибка ввода-вывода"
 
 # --- Интерфейс ---
 header = "Папка: {path}"
