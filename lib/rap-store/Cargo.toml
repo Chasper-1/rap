@@ -7,7 +7,7 @@ edition = "2024"
 tokio.workspace = true
 rusqlite.workspace = true
 anyhow.workspace = true
-serde = { version = "1", features = ["derive"] }
-toml = "0.9"
-rap-core = { path = "../rap-core" }
-rap-engine = { path = "../rap-engine" }
+serde.workspace = true
+toml.workspace = true
+rap-core.workspace = true
+rap-engine.workspace = true

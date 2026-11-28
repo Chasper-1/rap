@@ -7,13 +7,27 @@ edition = "2024"
 members = ["lib/rap-engine", "lib/rap-store", "lib/rap-i18n", "lib/rap-core", "rap-tui"]
 
 [workspace.dependencies]
+# external
 tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 rusqlite = { version = "0.40.1", features = ["bundled"] }
 anyhow = "1.0.104"
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+crossterm = "0.29.0"
+rodio = { version = "0.22.2", features = ["symphonia-all"] }
+symphonia = { version = "0.6", features = ["all-codecs", "opt-simd"] }
+ogg = "0.9.2"
+rusty-opus = "0.1.24"
+
+# internal
+rap-core = { path = "lib/rap-core" }
+rap-i18n = { path = "lib/rap-i18n" }
+rap-engine = { path = "lib/rap-engine" }
+rap-store = { path = "lib/rap-store" }
 
 [dependencies]
-rap-engine = { path = "lib/rap-engine" }
-tokio = { workspace = true }
+rap-engine.workspace = true
+tokio.workspace = true
 
 [profile.release]
 opt-level = 3
