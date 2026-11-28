@@ -216,4 +216,60 @@ mod tests {
         upsert_track(&conn, &updated).unwrap();
         assert_eq!(list_tracks(&conn).unwrap(), vec![updated]);
     }
+
+    #[test]
+    fn track_missing_is_none_and_null_fields_roundtrip() {
+        let conn = test_conn("track_nulls");
+        assert_eq!(get_track(&conn, "/music/ghost.mp3").unwrap(), None);
+
+        let track = TrackRow {
+            path: "/music/unknown.mp3".into(),
+            ..Default::default()
+        };
+        upsert_track(&conn, &track).unwrap();
+        assert_eq!(get_track(&conn, &track.path).unwrap(), Some(track));
+    }
+
+    #[test]
+    fn list_tracks_is_sorted_by_path() {
+        let conn = test_conn("track_order");
+        for path in ["/music/z.mp3", "/music/a.mp3", "/music/m.mp3"] {
+            upsert_track(
+                &conn,
+                &TrackRow {
+                    path: path.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let paths: Vec<_> = list_tracks(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.path)
+            .collect();
+        assert_eq!(paths, ["/music/a.mp3", "/music/m.mp3", "/music/z.mp3"]);
+    }
+
+    #[test]
+    fn open_creates_schema_in_new_file() {
+        let dir = std::env::temp_dir().join(format!("rap_store_open_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fresh.db");
+        if path.exists() {
+            std::fs::remove_file(&path).unwrap();
+        }
+        let conn = open(&path).expect("новая БД должна создаться со схемой");
+        let tables: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' \
+                 AND name IN ('settings', 'tracks')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 2);
+        drop(conn);
+        std::fs::remove_file(&path).unwrap();
+    }
 }
