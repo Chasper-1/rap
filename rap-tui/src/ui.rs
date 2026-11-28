@@ -59,44 +59,47 @@ pub fn format_time(secs: u64) -> String {
     }
 }
 
-// Рисует весь экран: заголовок, список, строку текущего трека, полоску.
-#[allow(clippy::too_many_arguments)]
-pub fn render<W: Write>(
-    out: &mut W,
-    strings: &Strings,
-    path: &str,
-    entries: &[Entry],
-    selected: usize,
-    track_name: Option<&str>,
-    paused: bool,
-    progress: f32,
-    volume: f32,
-    cur_secs: u64,
-    duration_secs: Option<u64>,
-) -> io::Result<()> {
+// Всё, что нужно для отрисовки одного кадра.
+pub struct RenderState<'a> {
+    pub path: &'a str,
+    pub entries: &'a [Entry],
+    pub selected: usize,
+    pub track_name: Option<&'a str>,
+    pub paused: bool,
+    pub progress: f32,
+    pub volume: f32,
+    pub cur_secs: u64,
+    pub duration_secs: Option<u64>,
+    // Одна строка ошибки над полоской прогресса.
+    pub error: Option<&'a str>,
+}
+
+// Рисует весь экран: заголовок, список, строку трека, ошибку, полоску.
+pub fn render<W: Write>(out: &mut W, strings: &Strings, state: &RenderState<'_>) -> io::Result<()> {
     let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
     let (w, h) = (w as usize, h as usize);
-    let list_h = h.saturating_sub(3); // минус заголовок, строка трека и полоска
+    // Минус заголовок, строка трека, строка ошибки и полоска.
+    let list_h = h.saturating_sub(4);
 
     // Заголовок
     queue!(
         out,
         MoveTo(0, 0),
-        Print(truncate(&strings.header_with(path), w)),
+        Print(truncate(&strings.header_with(state.path), w)),
         Clear(ClearType::UntilNewLine)
     )?;
 
     // Список
     for i in 0..list_h {
         queue!(out, MoveTo(0, i as u16 + 1))?;
-        let line = match entries.get(i) {
+        let line = match state.entries.get(i) {
             None if i == 0 => strings.empty_dir.clone(),
             None => String::new(),
             Some(e) if e.is_dir => format!("{}/", e.name),
             Some(e) => e.name.clone(),
         };
         let line = truncate(&line, w);
-        if i == selected {
+        if i == state.selected {
             queue!(
                 out,
                 Print(Attribute::Reverse),
@@ -110,36 +113,54 @@ pub fn render<W: Write>(
     }
 
     // Строка текущего трека: название, время 00:00/03:23, громкость
-    let track_line = match track_name {
+    let track_line = match state.track_name {
         Some(name) => {
-            let suffix = if paused { strings.paused.as_str() } else { "" };
-            let time = match duration_secs {
-                Some(d) => format!("{}/{}", format_time(cur_secs), format_time(d)),
-                None => format_time(cur_secs),
+            let suffix = if state.paused {
+                strings.paused.as_str()
+            } else {
+                ""
+            };
+            let time = match state.duration_secs {
+                Some(d) => format!("{}/{}", format_time(state.cur_secs), format_time(d)),
+                None => format_time(state.cur_secs),
             };
             format!(
                 "{}{}{} |  {}  |  {}",
                 strings.now_playing,
                 name,
                 suffix,
-                strings.volume_with((volume * 100.0).round() as u32),
+                strings.volume_with((state.volume * 100.0).round() as u32),
                 time
             )
         }
-        None => strings.volume_with((volume * 100.0).round() as u32),
+        None => strings.volume_with((state.volume * 100.0).round() as u32),
     };
     queue!(
         out,
-        MoveTo(0, h.saturating_sub(2) as u16),
+        MoveTo(0, h.saturating_sub(3) as u16),
         Print(truncate(&track_line, w)),
         Clear(ClearType::UntilNewLine)
     )?;
+
+    // Строка ошибки: одна, выделенная, над полоской прогресса.
+    // Пустая при отсутствии ошибки — чтобы не оставался мусор.
+    queue!(out, MoveTo(0, h.saturating_sub(2) as u16))?;
+    match state.error {
+        Some(err) => queue!(
+            out,
+            Print(Attribute::Reverse),
+            Print(truncate(&strings.error_line_with(err), w)),
+            Print(Attribute::Reset),
+            Clear(ClearType::UntilNewLine)
+        )?,
+        None => queue!(out, Clear(ClearType::UntilNewLine))?,
+    }
 
     // Полоска прогресса
     queue!(
         out,
         MoveTo(0, h.saturating_sub(1) as u16),
-        Print(progress_bar(progress, w))
+        Print(progress_bar(state.progress, w))
     )?;
 
     out.flush()

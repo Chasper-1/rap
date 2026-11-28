@@ -14,6 +14,9 @@ use rap_engine::{
 };
 use rap_i18n::Strings;
 use rap_store::Store;
+use rap_store::config::{Action, Config, Key, KeyBindings};
+
+use crate::layout::Layout;
 
 // Интервал тика перерисовки/проверки конца трека.
 const TICK: Duration = Duration::from_millis(150);
@@ -39,10 +42,32 @@ fn or_die(res: anyhow::Result<()>, what: &str) {
     res.unwrap_or_else(|e| panic!("{what}: {e}"));
 }
 
+// Клавиша терминала → ключ из конфига (символы уже нормализованы
+// потоком ввода по физической раскладке QWERTY).
+fn config_key(code: KeyCode) -> Option<Key> {
+    let key = match code {
+        KeyCode::Char(c) => Key::char(c),
+        KeyCode::Up => Key::named("Up"),
+        KeyCode::Down => Key::named("Down"),
+        KeyCode::Home => Key::named("Home"),
+        KeyCode::End => Key::named("End"),
+        KeyCode::Enter => Key::named("Enter"),
+        KeyCode::Backspace => Key::named("Backspace"),
+        KeyCode::Left => Key::named("Left"),
+        KeyCode::Right => Key::named("Right"),
+        KeyCode::Esc => Key::named("Esc"),
+        KeyCode::Tab => Key::named("Tab"),
+        _ => return None,
+    };
+    Some(key)
+}
+
 pub struct App {
     strings: Strings,
     engine: AudioEngine,
     store: Store,
+    keys: KeyBindings,
+    layout: Layout,
     stack: Vec<PathBuf>,
     entries: Vec<Entry>,
     audio_files: Vec<PathBuf>,
@@ -58,7 +83,12 @@ impl App {
     // Собирает приложение. `store` передаётся извне: одно соединение
     // на процесс. Ошибки (не читается папка, нет аудиоустройства)
     // возвращаются наружу — TUI ещё не включён, их можно показать в stderr.
-    pub async fn init(strings: Strings, store: Store, root: PathBuf) -> anyhow::Result<Self> {
+    pub async fn init(
+        strings: Strings,
+        store: Store,
+        root: PathBuf,
+        config: Config,
+    ) -> anyhow::Result<Self> {
         let entries = scanner::scan_dir(&root)
             .with_context(|| format!("не удалось прочитать папку {}", root.display()))?;
         let audio_files = scanner::audio_list(&entries);
@@ -108,6 +138,8 @@ impl App {
             strings,
             engine,
             store,
+            keys: config.keys,
+            layout: Layout::detect(),
             stack: vec![root],
             entries,
             audio_files,
@@ -121,7 +153,7 @@ impl App {
     }
 
     pub async fn run(&mut self) {
-        let mut rx = crate::input::spawn_event_reader();
+        let mut rx = crate::input::spawn_event_reader(self.layout);
         while self.running {
             let event = select! {
                 _ = sleep(TICK) => None,
@@ -172,24 +204,29 @@ impl App {
     }
 
     async fn on_key(&mut self, code: KeyCode) {
-        match code {
-            KeyCode::Up => self.selected = self.selected.saturating_sub(1),
-            KeyCode::Down => {
+        let Some(key) = config_key(code) else {
+            return;
+        };
+        let Some(action) = self.keys.action(&key) else {
+            return;
+        };
+        match action {
+            Action::Up => self.selected = self.selected.saturating_sub(1),
+            Action::Down => {
                 if self.selected + 1 < self.entries.len() {
                     self.selected += 1;
                 }
             }
-            KeyCode::Home => self.selected = 0,
-            KeyCode::End => self.selected = self.entries.len().saturating_sub(1),
-            KeyCode::Enter => self.activate_selected().await,
-            KeyCode::Backspace => self.go_back(),
-            KeyCode::Left => self.seek_relative(-SEEK_STEP).await,
-            KeyCode::Right => self.seek_relative(SEEK_STEP).await,
-            KeyCode::Char('q') => self.running = false,
-            KeyCode::Char(' ') => self.toggle_pause().await,
-            KeyCode::Char('+') | KeyCode::Char('=') => self.change_volume(VOLUME_STEP).await,
-            KeyCode::Char('-') | KeyCode::Char('_') => self.change_volume(-VOLUME_STEP).await,
-            _ => {}
+            Action::Home => self.selected = 0,
+            Action::End => self.selected = self.entries.len().saturating_sub(1),
+            Action::Activate => self.activate_selected().await,
+            Action::Back => self.go_back(),
+            Action::SeekBack => self.seek_relative(-SEEK_STEP).await,
+            Action::SeekForward => self.seek_relative(SEEK_STEP).await,
+            Action::Quit => self.running = false,
+            Action::TogglePause => self.toggle_pause().await,
+            Action::VolumeUp => self.change_volume(VOLUME_STEP).await,
+            Action::VolumeDown => self.change_volume(-VOLUME_STEP).await,
         }
     }
 
@@ -394,19 +431,20 @@ impl App {
             None => (None, false, 0.0, 0, None),
         };
 
-        crate::ui::render(
-            &mut out,
-            &self.strings,
-            &path,
-            &self.entries,
-            self.selected,
-            track_name.as_deref(),
+        let engine_error = self.engine.error();
+        let state = crate::ui::RenderState {
+            path: &path,
+            entries: &self.entries,
+            selected: self.selected,
+            track_name: track_name.as_deref(),
             paused,
             progress,
-            self.volume,
+            volume: self.volume,
             cur_secs,
             duration_secs,
-        )
+            error: engine_error.as_deref(),
+        };
+        crate::ui::render(&mut out, &self.strings, &state)
     }
 }
 

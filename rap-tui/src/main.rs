@@ -1,17 +1,22 @@
 mod app;
 mod input;
+mod layout;
 mod ui;
 
 use std::io;
 use std::path::PathBuf;
 use std::process::exit;
 
+use crossterm::event::{
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use rap_i18n::Strings;
 use rap_store::Store;
+use rap_store::config;
 
 #[tokio::main]
 async fn main() {
@@ -26,6 +31,16 @@ async fn main() {
     store.set_lang(&lang).await;
 
     let strings = Strings::load(&lang);
+
+    // Битый конфиг — ошибка, а не тихий возврат к дефолтам.
+    let config = match config::load_config() {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("{}", strings.error_config_with(&format!("{e:#}")));
+            exit(1);
+        }
+    };
+
     let root =
         path_arg.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
@@ -46,18 +61,24 @@ async fn main() {
         exit(1);
     }
     let mut stdout = io::stdout();
-    // EnableMouseCapture перехватывает клики терминалом — текст не выделяется
+    // EnableMouseCapture перехватывает клики терминалом — текст не выделяется.
+    // Kitty-флаги дают точные коды клавиш и разделяют Press/Repeat/Release.
+    let kitty_flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+        | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+        | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+        | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS;
     if let Err(e) = execute!(
         stdout,
         EnterAlternateScreen,
-        crossterm::event::EnableMouseCapture
+        crossterm::event::EnableMouseCapture,
+        PushKeyboardEnhancementFlags(kitty_flags)
     ) {
         eprintln!("{}", strings.error_alt_screen_enter_with(&e.to_string()));
         exit(1);
     }
 
     // Приложение владеет хранилищем дальше: одно соединение на процесс.
-    match app::App::init(strings.clone(), store, root).await {
+    match app::App::init(strings.clone(), store, root, config).await {
         Ok(mut app) => app.run().await,
         Err(e) => {
             eprintln!("{e:#}");
@@ -68,6 +89,7 @@ async fn main() {
     if let Err(e) = execute!(
         stdout,
         crossterm::event::DisableMouseCapture,
+        PopKeyboardEnhancementFlags,
         LeaveAlternateScreen
     ) {
         eprintln!("{}", strings.error_alt_screen_leave_with(&e.to_string()));
