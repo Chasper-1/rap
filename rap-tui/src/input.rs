@@ -1,5 +1,5 @@
 use crossterm::event::{self, Event};
-use rap_engine::tokio::sync::mpsc;
+use std::sync::mpsc;
 
 use crate::layout::Layout;
 
@@ -8,7 +8,7 @@ pub type InputResult = Result<Event, String>;
 
 // Канал событий и поток, который их читает.
 pub struct EventReader {
-    pub rx: mpsc::UnboundedReceiver<InputResult>,
+    pub rx: mpsc::Receiver<InputResult>,
     pub thread: std::thread::JoinHandle<()>,
 }
 
@@ -17,7 +17,7 @@ pub struct EventReader {
 // Символы раскладки сразу приводятся к физическим клавишам QWERTY,
 // чтобы `on_key` работал с привязками из конфига.
 pub fn spawn_event_reader(layout: Layout) -> EventReader {
-    let (tx, rx) = mpsc::unbounded_channel();
+    let (tx, rx) = mpsc::channel();
     let thread = std::thread::spawn(move || {
         loop {
             match event::read() {

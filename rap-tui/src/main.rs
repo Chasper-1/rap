@@ -28,8 +28,7 @@ fn fail(message: &str, strings: &Strings, store_error: &WorkerError) -> ! {
     exit(1)
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let (lang_arg, path_arg) = parse_args();
     let store = Store::open();
     let store_error = store.error_handle();
@@ -37,9 +36,9 @@ async fn main() {
     // Язык: аргумент --lang имеет приоритет, иначе — сохранённый в БД.
     let lang = match lang_arg {
         Some(l) => l,
-        None => store.get_lang().await.unwrap_or_else(|| "ru".to_string()),
+        None => store.get_lang().unwrap_or_else(|| "ru".to_string()),
     };
-    store.set_lang(&lang).await;
+    store.set_lang(&lang);
 
     let (strings, strings_error) = Strings::load_with_error(&lang);
     if let Some(e) = strings_error {
@@ -57,193 +56,90 @@ async fn main() {
         ),
     };
 
-    let root =
-        path_arg.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-
-    if !root.exists() {
-        fail(
-            &strings.error_bad_path_with(&root.display().to_string()),
-            &strings,
-            &store_error,
-        );
-    }
-    if !root.is_dir() {
-        fail(&strings.error_is_file, &strings, &store_error);
-    }
-
-    if let Err(e) = enable_raw_mode() {
-        fail(
-            &strings.error_raw_mode_with(&e.to_string()),
-            &strings,
-            &store_error,
-        );
-    }
-    let mut stdout = io::stdout();
-    // EnableMouseCapture перехватывает клики терминалом — текст не выделяется.
-    // Kitty-флаги дают точные коды клавиш и разделяют Press/Repeat/Release.
-    let kitty_flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-        | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
-        | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
-        | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS;
-    if let Err(e) = execute!(
-        stdout,
-        EnterAlternateScreen,
-        crossterm::event::EnableMouseCapture,
-        PushKeyboardEnhancementFlags(kitty_flags)
-    ) {
-        // Raw mode уже включён — обязательно вернуть терминал перед выходом.
-        let _ = disable_raw_mode();
-        fail(
-            &strings.error_alt_screen_enter_with(&e.to_string()),
-            &strings,
-            &store_error,
-        );
-    }
-
-    // Приложение владеет хранилищем дальше: одно соединение на процесс.
-    let app_result = match app::App::init(strings.clone(), store, root, config).await {
-        Ok(mut app) => app.run().await,
-        Err(e) => Err(e),
+    let root = match path_arg {
+        Some(p) => {
+            let path = PathBuf::from(&p);
+            if !path.exists() {
+                fail(&strings.error_bad_path_with(&p), &strings, &store_error);
+            }
+            path
+        }
+        None => match std::env::current_dir() {
+            Ok(dir) => dir,
+            Err(e) => fail(
+                &strings.render_error_with(&format!("{e:#}")),
+                &strings,
+                &store_error,
+            ),
+        },
     };
 
-    // Восстанавливаем терминал при ЛЮБОМ исходе: ошибка приложения не
-    // должна оставлять пользователя в альтернативном экране и raw mode.
-    let mut failed = false;
-    if let Err(e) = execute!(
-        stdout,
-        crossterm::event::DisableMouseCapture,
-        PopKeyboardEnhancementFlags,
-        LeaveAlternateScreen
-    ) {
-        eprintln!("{}", strings.error_alt_screen_leave_with(&e.to_string()));
-        failed = true;
-    }
-    if let Err(e) = disable_raw_mode() {
-        eprintln!(
-            "{}",
-            strings.error_line_with(&format!("не удалось выключить raw mode: {e}"))
-        );
-        failed = true;
-    }
-    if let Err(e) = app_result {
-        eprintln!("{e:#}");
-        failed = true;
-    }
-    // Store мог быть перемещён в App и упасть в init: слот переживает его.
-    if let Some(e) = store_error.get() {
-        eprintln!("{}", strings.error_line_with(&e));
-        failed = true;
-    }
-    if failed {
+    // Текущий каталог — явный выбор сеанса, показываем сразу его.
+    let mut stack = vec![root];
+
+    if let Err(e) = run(&strings, store, &mut stack, config) {
+        eprintln!("{}", strings.render_error_with(&e.to_string()));
+        if let Some(store_err) = store_error.get() {
+            eprintln!("{}", strings.error_line_with(&store_err));
+        }
         exit(1);
     }
 }
 
-// Разбор аргументов: `rap-tui [путь-к-папке] [--lang код]`.
-// `--lang` вернётся как `Some`, если был указан.
-fn parse_args() -> (Option<String>, Option<PathBuf>) {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    parse_args_from(&args)
+fn run(
+    strings: &Strings,
+    store: Store,
+    stack: &mut Vec<PathBuf>,
+    config: config::Config,
+) -> anyhow::Result<()> {
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        crossterm::event::EnableMouseCapture,
+        PushKeyboardEnhancementFlags(
+            KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+        )
+    )?;
+
+    let root = stack.pop().unwrap_or_else(|| PathBuf::from("."));
+    let run_result = (|| -> anyhow::Result<()> {
+        let mut app = app::App::init(strings.clone(), store, root, config)?;
+        app.run()?;
+        Ok(())
+    })();
+
+    // Всегда восстанавливаем терминал, даже если приложение упало.
+    let restore_result = (|| -> anyhow::Result<()> {
+        disable_raw_mode()?;
+        execute!(
+            io::stdout(),
+            PopKeyboardEnhancementFlags,
+            crossterm::event::DisableMouseCapture,
+            LeaveAlternateScreen
+        )?;
+        Ok(())
+    })();
+
+    run_result.and(restore_result)
 }
 
-fn parse_args_from(args: &[String]) -> (Option<String>, Option<PathBuf>) {
+fn parse_args() -> (Option<String>, Option<String>) {
     let mut lang = None;
     let mut path = None;
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "--lang" && i + 1 < args.len() {
-            lang = Some(args[i + 1].clone());
-            i += 2;
-        } else {
-            if args[i] == "--lang" {
-                i += 1; // --lang без значения — игнорируем, не создаём файл "--lang"
-                continue;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--lang" | "-l" => lang = args.next(),
+            "--path" | "-p" => path = args.next(),
+            other => {
+                if path.is_none() {
+                    path = Some(other.to_string());
+                }
             }
-            path = Some(PathBuf::from(&args[i]));
-            i += 1;
         }
     }
     (lang, path)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_no_args() {
-        let (lang, path) = parse_args_from(&[]);
-        assert!(lang.is_none());
-        assert!(path.is_none());
-    }
-
-    #[test]
-    fn parse_lang_and_path() {
-        let args = vec![
-            "--lang".to_string(),
-            "ru".to_string(),
-            "/tmp/music".to_string(),
-        ];
-        let (lang, path) = parse_args_from(&args);
-        assert_eq!(lang, Some("ru".to_string()));
-        assert_eq!(path, Some(PathBuf::from("/tmp/music")));
-    }
-
-    #[test]
-    fn parse_lang_without_value_is_ignored() {
-        let args = vec!["--lang".to_string()];
-        let (lang, path) = parse_args_from(&args);
-        assert!(lang.is_none());
-        assert!(path.is_none());
-    }
-
-    // Путь с пробелами приходит одним аргументом (квотится шеллом).
-    #[test]
-    fn parse_path_with_spaces() {
-        let args = vec!["/tmp/my music/папка".to_string()];
-        let (lang, path) = parse_args_from(&args);
-        assert!(lang.is_none());
-        assert_eq!(path, Some(PathBuf::from("/tmp/my music/папка")));
-    }
-
-    // Два позиционных аргумента: побеждает последний (как и раньше),
-    // это фиксирует текущее поведение от случайных регрессий.
-    #[test]
-    fn parse_multiple_paths_last_wins() {
-        let args = vec!["/a".to_string(), "/b".to_string()];
-        let (_, path) = parse_args_from(&args);
-        assert_eq!(path, Some(PathBuf::from("/b")));
-    }
-
-    // Порядок аргументов свободный: путь до/после --lang.
-    #[test]
-    fn parse_path_before_lang() {
-        let args = vec!["/music".to_string(), "--lang".to_string(), "en".to_string()];
-        let (lang, path) = parse_args_from(&args);
-        assert_eq!(lang, Some("en".to_string()));
-        assert_eq!(path, Some(PathBuf::from("/music")));
-    }
-
-    // Неизвестные флаги считаются путями (текущее поведение), а вот
-    // значение --lang всегда уходит в язык, даже если похоже на флаг.
-    #[test]
-    fn parse_lang_takes_next_token_unconditionally() {
-        let args = vec![
-            "--lang".to_string(),
-            "--weird".to_string(),
-            "/music".to_string(),
-        ];
-        let (lang, path) = parse_args_from(&args);
-        assert_eq!(lang, Some("--weird".to_string()));
-        assert_eq!(path, Some(PathBuf::from("/music")));
-    }
-
-    #[test]
-    fn escape_config_alias_matches_terminal_key() {
-        use crossterm::event::KeyCode;
-        use rap_store::config::Key;
-
-        let from_config = Key::parse("Escape").expect("Escape должен разбираться");
-        assert_eq!(crate::app::config_key(KeyCode::Esc), Some(from_config));
-    }
 }

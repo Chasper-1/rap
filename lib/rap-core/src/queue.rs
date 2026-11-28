@@ -30,4 +30,15 @@ mod tests {
     fn next_in_empty_list() {
         assert_eq!(next_index(0, 0), None);
     }
+
+    #[test]
+    fn next_with_out_of_range_current() {
+        assert_eq!(next_index(0, 1), None);
+        assert_eq!(next_index(3, 5), None);
+    }
+
+    #[test]
+    fn next_at_first_of_two() {
+        assert_eq!(next_index(2, 0), Some(1));
+    }
 }

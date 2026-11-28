@@ -1,5 +1,6 @@
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow};
@@ -8,10 +9,7 @@ use rap_core::{
     queue,
     scanner::{self, Entry},
 };
-use rap_engine::{
-    AudioEngine,
-    tokio::{select, time::sleep},
-};
+use rap_engine::AudioEngine;
 use rap_i18n::Strings;
 use rap_store::Store;
 use rap_store::config::{Action, Config, Key, KeyBindings};
@@ -83,7 +81,7 @@ impl App {
     // Собирает приложение. `store` передаётся извне: одно соединение
     // на процесс. Ошибки (не читается папка, нет аудиоустройства)
     // возвращаются наружу — TUI ещё не включён, их можно показать в stderr.
-    pub async fn init(
+    pub fn init(
         strings: Strings,
         store: Store,
         root: PathBuf,
@@ -93,17 +91,16 @@ impl App {
             .with_context(|| format!("не удалось прочитать папку {}", root.display()))?;
         let audio_files = scanner::audio_list(&entries);
 
-        let volume = store.get_volume().await.unwrap_or(1.0);
+        let volume = store.get_volume().unwrap_or(1.0);
         let engine = AudioEngine::new().context("не удалось запустить аудиодвижок")?;
         engine
             .set_volume(volume)
-            .await
             .context("не удалось применить громкость")?;
 
         // Продолжение с места, где остановились в прошлый раз.
         // Трек запускается СРАЗУ в паузе одной командой движка:
         // звук не успевает зазвучать при старте плеера.
-        let resume = store.get_resume().await;
+        let resume = store.get_resume();
         let mut track = None;
         let mut paused = false;
         let mut selected = 0;
@@ -113,10 +110,9 @@ impl App {
             if path_buf.exists() {
                 engine
                     .play_paused(&path, pos)
-                    .await
                     .context("не удалось запустить трек на паузе")?;
                 paused = true;
-                let duration = match probe_duration_blocking(&path_buf).await {
+                let duration = match probe_duration(&path_buf) {
                     Ok(d) => d,
                     Err(e) => {
                         notice = Some(format!(
@@ -167,53 +163,47 @@ impl App {
 
     // Все ошибки (команды движка, отрисовка, завершение) возвращаются
     // наружу: main покажет их пользователю и восстановит терминал.
-    pub async fn run(&mut self) -> anyhow::Result<()> {
+    pub fn run(&mut self) -> anyhow::Result<()> {
         let reader = crate::input::spawn_event_reader(self.layout);
-        let mut rx = reader.rx;
+        let rx = reader.rx;
         self.input_thread = Some(reader.thread);
         let mut run_error: Option<String> = None;
         while self.running {
-            let event = select! {
-                _ = sleep(TICK) => None,
-                // None — поток чтения событий умер (терминал закрыт):
-                // иначе select раскрутился бы в вечный цикл.
-                ev = rx.recv() => {
-                    match ev {
-                        Some(Ok(ev)) => Some(ev),
-                        Some(Err(e)) => {
-                            // Причина больше не скрывается: показываем её и
-                            // корректно завершаемся с сохранением позиции.
-                            self.notice = Some(e.clone());
-                            self.input_error = Some(e);
-                            self.running = false;
-                            None
-                        }
-                        None => {
-                            self.running = false;
-                            // Канал закрылся — поток уже закончил работу.
-                            // Паника в нём больше не пропадает бесследно.
-                            if let Some(thread) = self.input_thread.take()
-                                && thread.join().is_err()
-                            {
-                                let message = "поток чтения терминала завершился паникой";
-                                self.notice = Some(message.into());
-                                self.input_error = Some(message.into());
-                            }
-                            break;
-                        }
+            let event = match rx.recv_timeout(TICK) {
+                Ok(Ok(ev)) => Some(ev),
+                Ok(Err(e)) => {
+                    // Причина больше не скрывается: показываем её и
+                    // корректно завершаемся с сохранением позиции.
+                    self.notice = Some(e.clone());
+                    self.input_error = Some(e);
+                    self.running = false;
+                    None
+                }
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.running = false;
+                    // Канал закрылся — поток уже закончил работу.
+                    // Паника в нём больше не пропадает бесследно.
+                    if let Some(thread) = self.input_thread.take()
+                        && thread.join().is_err()
+                    {
+                        let message = "поток чтения терминала завершился паникой";
+                        self.notice = Some(message.into());
+                        self.input_error = Some(message.into());
                     }
-                },
+                    break;
+                }
             };
 
             // Ошибку цикла запоминаем, но НЕ возвращаем сразу: иначе
             // не сохранится позиция и не прочитаются слоты ошибок.
             if let Some(event) = event
-                && let Err(e) = self.handle(event).await
+                && let Err(e) = self.handle(event)
             {
                 run_error = Some(format!("{e:#}"));
                 break;
             }
-            if let Err(e) = self.on_tick().await {
+            if let Err(e) = self.on_tick() {
                 run_error = Some(format!("{e:#}"));
                 break;
             }
@@ -226,14 +216,13 @@ impl App {
         match &self.track {
             Some(t) if !self.engine.is_empty() => {
                 self.store
-                    .set_resume(&t.path.display().to_string(), self.engine.get_current_pos())
-                    .await;
+                    .set_resume(&t.path.display().to_string(), self.engine.get_current_pos());
             }
             _ => {
-                self.store.clear_resume().await;
+                self.store.clear_resume();
             }
         }
-        let shutdown_error = match self.engine.shutdown().await {
+        let shutdown_error = match self.engine.shutdown() {
             Ok(()) => None,
             Err(e) => Some(format!("движок не остановился: {e:#}")),
         };
@@ -255,17 +244,17 @@ impl App {
         }
     }
 
-    async fn handle(&mut self, event: Event) -> anyhow::Result<()> {
+    fn handle(&mut self, event: Event) -> anyhow::Result<()> {
         match event {
             // Press и Repeat (зажатая клавиша) — оба обрабатываем,
             // отбрасываем только Release
-            Event::Key(k) if k.kind != KeyEventKind::Release => self.on_key(k.code).await,
-            Event::Mouse(m) => self.on_mouse(m.kind, m.row, m.column).await,
+            Event::Key(k) if k.kind != KeyEventKind::Release => self.on_key(k.code),
+            Event::Mouse(m) => self.on_mouse(m.kind, m.row, m.column),
             _ => Ok(()),
         }
     }
 
-    async fn on_key(&mut self, code: KeyCode) -> anyhow::Result<()> {
+    fn on_key(&mut self, code: KeyCode) -> anyhow::Result<()> {
         let Some(key) = config_key(code) else {
             return Ok(());
         };
@@ -281,42 +270,40 @@ impl App {
             }
             Action::Home => self.selected = 0,
             Action::End => self.selected = self.entries.len().saturating_sub(1),
-            Action::Activate => self.activate_selected().await?,
+            Action::Activate => self.activate_selected()?,
             Action::Back => self.go_back(),
-            Action::SeekBack => self.seek_relative(-SEEK_STEP).await?,
-            Action::SeekForward => self.seek_relative(SEEK_STEP).await?,
+            Action::SeekBack => self.seek_relative(-SEEK_STEP)?,
+            Action::SeekForward => self.seek_relative(SEEK_STEP)?,
             Action::Quit => self.running = false,
-            Action::TogglePause => self.toggle_pause().await?,
-            Action::VolumeUp => self.change_volume(VOLUME_STEP).await?,
-            Action::VolumeDown => self.change_volume(-VOLUME_STEP).await?,
+            Action::TogglePause => self.toggle_pause()?,
+            Action::VolumeUp => self.change_volume(VOLUME_STEP)?,
+            Action::VolumeDown => self.change_volume(-VOLUME_STEP)?,
         }
         Ok(())
     }
 
-    async fn change_volume(&mut self, delta: f32) -> anyhow::Result<()> {
+    fn change_volume(&mut self, delta: f32) -> anyhow::Result<()> {
         self.volume = (self.volume + delta).clamp(0.0, 1.0);
         self.engine
             .set_volume(self.volume)
-            .await
             .context("не удалось изменить громкость")?;
-        self.store.set_volume(self.volume).await;
+        self.store.set_volume(self.volume);
         Ok(())
     }
 
-    async fn seek_relative(&mut self, offset_secs: i64) -> anyhow::Result<()> {
+    fn seek_relative(&mut self, offset_secs: i64) -> anyhow::Result<()> {
         if self.track.is_none() {
             return Ok(());
         }
         self.engine
             .seek_relative(offset_secs)
-            .await
             .context("не удалось перемотать")?;
         Ok(())
     }
 
     // Перемотка по клику на полоске прогресса: позиция пропорциональна
     // столбцу. Полоска обрамлена '[ ]' — клик считается по внутренней части.
-    async fn seek_to_click(&mut self, column: u16, width: u16) -> anyhow::Result<()> {
+    fn seek_to_click(&mut self, column: u16, width: u16) -> anyhow::Result<()> {
         let Some(duration) = self.track.as_ref().and_then(|t| t.duration) else {
             return Ok(());
         };
@@ -329,17 +316,11 @@ impl App {
         let secs = (pos as f64 / inner as f64 * duration.as_secs_f64()) as u64;
         self.engine
             .seek_to(secs)
-            .await
             .context("не удалось перемотать по клику")?;
         Ok(())
     }
 
-    async fn on_mouse(
-        &mut self,
-        kind: MouseEventKind,
-        row: u16,
-        column: u16,
-    ) -> anyhow::Result<()> {
+    fn on_mouse(&mut self, kind: MouseEventKind, row: u16, column: u16) -> anyhow::Result<()> {
         match kind {
             MouseEventKind::ScrollUp => self.selected = self.selected.saturating_sub(1),
             MouseEventKind::ScrollDown => {
@@ -352,7 +333,7 @@ impl App {
                 let (w, h) =
                     crossterm::terminal::size().context("не удалось получить размер терминала")?;
                 if row == h.saturating_sub(1) {
-                    return self.seek_to_click(column, w).await;
+                    return self.seek_to_click(column, w);
                 }
                 if row == 0 {
                     return Ok(());
@@ -367,7 +348,7 @@ impl App {
                 self.last_click = Some((idx, now));
                 self.selected = idx;
                 if is_double {
-                    return self.activate_selected().await;
+                    return self.activate_selected();
                 }
             }
             _ => {}
@@ -375,7 +356,7 @@ impl App {
         Ok(())
     }
 
-    async fn activate_selected(&mut self) -> anyhow::Result<()> {
+    fn activate_selected(&mut self) -> anyhow::Result<()> {
         let Some(entry) = self.entries.get(self.selected).cloned() else {
             return Ok(());
         };
@@ -383,7 +364,7 @@ impl App {
             self.stack.push(entry.path);
             self.rescan();
         } else if let Some(idx) = self.audio_files.iter().position(|p| *p == entry.path) {
-            self.play_at(idx).await?;
+            self.play_at(idx)?;
         }
         Ok(())
     }
@@ -432,36 +413,31 @@ impl App {
         self.selected = self.selected.min(self.entries.len().saturating_sub(1));
     }
 
-    async fn toggle_pause(&mut self) -> anyhow::Result<()> {
+    fn toggle_pause(&mut self) -> anyhow::Result<()> {
         if self.track.is_none() {
             return Ok(());
         }
         if self.paused {
-            self.engine
-                .resume()
-                .await
-                .context("не удалось продолжить")?;
+            self.engine.resume().context("не удалось продолжить")?;
         } else {
             self.engine
                 .pause()
-                .await
                 .context("не удалось поставить на паузу")?;
         }
         self.paused = !self.paused;
         Ok(())
     }
 
-    async fn play_at(&mut self, idx: usize) -> anyhow::Result<()> {
+    fn play_at(&mut self, idx: usize) -> anyhow::Result<()> {
         let Some(path) = self.audio_files.get(idx).cloned() else {
             return Ok(());
         };
         let path_str = path.to_string_lossy().into_owned();
         self.engine
             .play(&path_str)
-            .await
             .context("не удалось запустить трек")?;
 
-        let duration = match probe_duration_blocking(&path).await {
+        let duration = match probe_duration(&path) {
             Ok(d) => d,
             Err(e) => {
                 self.notice = Some(format!(
@@ -483,7 +459,7 @@ impl App {
     }
 
     // Авто-переход на следующий файл после окончания текущего.
-    async fn on_tick(&mut self) -> anyhow::Result<()> {
+    fn on_tick(&mut self) -> anyhow::Result<()> {
         let Some(track) = self.track.as_ref() else {
             return Ok(());
         };
@@ -496,12 +472,12 @@ impl App {
         }
         let next = queue::next_index(self.audio_files.len(), track.index);
         if let Some(next) = next {
-            self.play_at(next).await?;
+            self.play_at(next)?;
         } else {
             // Очередь завершилась — в следующий раз начинаем с нуля
             self.track = None;
             self.paused = false;
-            self.store.clear_resume().await;
+            self.store.clear_resume();
         }
         Ok(())
     }
@@ -564,14 +540,10 @@ impl App {
     }
 }
 
-// Длительность трека: файл читается синхронно — выносим в блокирующий поток.
-// Сбой самой задачи — ошибка, а не тихий возврат «длительность неизвестна».
-async fn probe_duration_blocking(path: &Path) -> anyhow::Result<Option<Duration>> {
-    let path = path.to_owned();
-    rap_engine::tokio::task::spawn_blocking(move || rap_engine::probe_duration_result(&path))
-        .await
-        .context("задача определения длительности завершилась ошибкой")?
-        .context("не удалось определить длительность трека")
+// Длительность трека читается синхронно; при необходимости вызывающий
+// может вынести это в отдельный поток.
+fn probe_duration(path: &Path) -> anyhow::Result<Option<Duration>> {
+    rap_engine::probe_duration_result(path).context("не удалось определить длительность трека")
 }
 
 #[cfg(test)]

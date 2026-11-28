@@ -354,4 +354,28 @@ mod tests {
         let mut out = FailWriter;
         assert!(render(&mut out, &Strings::default(), &state, (80, 24)).is_err());
     }
+
+    #[test]
+    fn truncate_counts_chars_not_bytes() {
+        assert_eq!(truncate("привет", 3), "при");
+        assert_eq!(truncate("привет", 0), "");
+        assert_eq!(truncate("abc", 10), "abc");
+    }
+
+    #[test]
+    fn format_time_handles_hours_and_boundaries() {
+        assert_eq!(format_time(0), "00:00");
+        assert_eq!(format_time(59), "00:59");
+        assert_eq!(format_time(60), "01:00");
+        assert_eq!(format_time(3599), "59:59");
+        assert_eq!(format_time(3600), "1:00:00");
+        assert_eq!(format_time(3600 * 25 + 61), "25:01:01");
+    }
+
+    #[test]
+    fn progress_bar_tiny_widths_and_nan() {
+        assert_eq!(progress_bar(0.5, 0), "");
+        assert_eq!(progress_bar(0.5, 1), "");
+        assert_eq!(progress_bar(f32::NAN, 4), "[  ]");
+    }
 }
