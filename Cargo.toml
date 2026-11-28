@@ -25,6 +25,7 @@ rap-store = { path = "lib/rap-store" }
 
 [dependencies]
 rap-engine.workspace = true
+rap-i18n.workspace = true
 
 [profile.release]
 opt-level = 3

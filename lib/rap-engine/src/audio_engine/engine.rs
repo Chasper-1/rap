@@ -6,6 +6,7 @@ use super::source_factory;
 use super::status::EngineStatus;
 
 use anyhow::anyhow;
+use rap_i18n::Strings;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -180,6 +181,7 @@ struct Shared {
     playback: Mutex<Playback>,
     status: Arc<Mutex<EngineStatus>>,
     out_rate: Mutex<u32>,
+    strings: Strings,
 }
 
 fn fade_to(shared: &Arc<Shared>, target: f32) {
@@ -246,7 +248,7 @@ fn handle_command(
     match cmd {
         AudioCmd::Play { path, channels } => {
             *decode_errors = DecodeErrorSink::default();
-            match source_factory::open_source_with_errors(&path, channels, decode_errors.clone()) {
+            match source_factory::open_source_with_errors(&path, channels, decode_errors.clone(), &shared.strings) {
                 Ok(src) => {
                     fade_to(shared, 0.0);
                     {
@@ -267,7 +269,7 @@ fn handle_command(
             seek_secs,
         } => {
             *decode_errors = DecodeErrorSink::default();
-            match source_factory::open_source_with_errors(&path, channels, decode_errors.clone()) {
+            match source_factory::open_source_with_errors(&path, channels, decode_errors.clone(), &shared.strings) {
                 Ok(src) => {
                     fade_to(shared, 0.0);
                     {
@@ -385,7 +387,7 @@ pub struct AudioEngine {
 }
 
 impl AudioEngine {
-    pub fn new() -> anyhow::Result<Self> {
+    pub fn new(strings: Strings) -> anyhow::Result<Self> {
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<AudioCmd>(64);
         let status = Arc::new(Mutex::new(EngineStatus::default()));
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -394,6 +396,7 @@ impl AudioEngine {
             playback: Mutex::new(Playback::new()),
             status: status.clone(),
             out_rate: Mutex::new(48000),
+            strings,
         });
 
         let shared_for_cb = shared.clone();

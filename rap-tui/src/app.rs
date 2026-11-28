@@ -92,7 +92,7 @@ impl App {
         let audio_files = scanner::audio_list(&entries);
 
         let volume = store.get_volume().unwrap_or(1.0);
-        let engine = AudioEngine::new().context("не удалось запустить аудиодвижок")?;
+        let engine = AudioEngine::new(strings.clone()).context("не удалось запустить аудиодвижок")?;
         engine
             .set_volume(volume)
             .context("не удалось применить громкость")?;

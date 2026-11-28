@@ -1,7 +1,8 @@
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{self, BufReader};
 
-use anyhow::Context;
+use anyhow::anyhow;
+use rap_i18n::Strings;
 
 use crate::audio_engine::DecodeErrorSink;
 use crate::audio_engine::decoder::{OpusSource, SymphoniaSource};
@@ -11,7 +12,7 @@ use crate::audio_engine::source::PcmSource;
 // Ошибки (нет файла, битый файл) возвращаются наружу —
 // цикл движка решает, что с ними делать.
 pub fn open_source(path: &str, channels: u16) -> anyhow::Result<Box<dyn PcmSource + Send>> {
-    open_source_with_errors(path, channels, DecodeErrorSink::default())
+    open_source_with_errors(path, channels, DecodeErrorSink::default(), &Strings::default())
 }
 
 // То же, но с слотом для ошибок декодирования уже после открытия файла:
@@ -20,8 +21,17 @@ pub fn open_source_with_errors(
     path: &str,
     channels: u16,
     errors: DecodeErrorSink,
+    strings: &Strings,
 ) -> anyhow::Result<Box<dyn PcmSource + Send>> {
-    let file = File::open(path).with_context(|| format!("не удалось открыть файл: {path}"))?;
+    let file = File::open(path).map_err(|e| {
+        let message = match e.kind() {
+            io::ErrorKind::NotFound => strings.error_file_not_found_with(path),
+            io::ErrorKind::PermissionDenied => strings.error_file_permission_with(path),
+            io::ErrorKind::IsADirectory => strings.error_file_is_dir_with(path),
+            _ => strings.error_file_io_with(path),
+        };
+        anyhow!(message)
+    })?;
 
     let source: Box<dyn PcmSource + Send> = match path.rsplit('.').next() {
         Some(ext) if ext.eq_ignore_ascii_case("opus") => {

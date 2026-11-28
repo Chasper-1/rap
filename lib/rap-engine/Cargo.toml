@@ -8,4 +8,5 @@ anyhow.workspace = true
 symphonia.workspace = true
 ogg.workspace = true
 rusty-opus.workspace = true
+rap-i18n.workspace = true
 cpal = "0.18.2"
