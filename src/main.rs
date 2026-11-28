@@ -37,8 +37,7 @@ fn remember_shutdown_error(seen: &mut Vec<String>, result: Result<(), impl std::
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Путь к аудиофайлу передаётся аргументом: rap <путь/к/файлу>
     let args: Vec<String> = env::args().skip(1).collect();
     let path = path_from_args(&args);
@@ -57,13 +56,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut engine = AudioEngine::new()?;
 
-    engine.play(&path).await?;
+    engine.play(&path)?;
 
     // Ждём, пока трек начнёт играть (загрузится и не будет пустым)
     let mut seen_errors = Vec::new();
     let mut loaded = false;
     for _ in 0..50 {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        std::thread::sleep(Duration::from_millis(200));
         remember_error(&mut seen_errors, engine.error());
         if !engine.is_empty() {
             loaded = true;
@@ -76,20 +75,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if !loaded {
-        remember_shutdown_error(&mut seen_errors, engine.shutdown().await);
+        remember_shutdown_error(&mut seen_errors, engine.shutdown());
         return Err(load_error(&path, &seen_errors).into());
     }
 
     // Ждём конца воспроизведения, не теряя ошибок декодирования.
     loop {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        std::thread::sleep(Duration::from_millis(500));
         remember_error(&mut seen_errors, engine.error());
         if engine.is_empty() {
             break;
         }
     }
 
-    remember_shutdown_error(&mut seen_errors, engine.shutdown().await);
+    remember_shutdown_error(&mut seen_errors, engine.shutdown());
     match joined_errors(&seen_errors) {
         Some(e) => Err(std::io::Error::other(format!("Ошибки воспроизведения {path}: {e}")).into()),
         None => Ok(()),
@@ -134,6 +133,29 @@ mod tests {
             seen,
             ["битый файл", "не удалось остановить движок: таймаут"]
         );
+    }
+
+    #[test]
+    fn path_from_args_single_and_empty_parts() {
+        assert_eq!(path_from_args(&["файл.mp3".to_string()]), "файл.mp3");
+        assert_eq!(
+            path_from_args(&["".to_string(), "a.mp3".to_string()]),
+            " a.mp3"
+        );
+    }
+
+    #[test]
+    fn joined_errors_preserves_order() {
+        let seen = vec!["первая".to_string(), "вторая".to_string()];
+        assert_eq!(joined_errors(&seen), Some("первая; вторая".into()));
+        assert_eq!(joined_errors(&[]), None);
+    }
+
+    #[test]
+    fn shutdown_ok_adds_nothing() {
+        let mut seen = vec!["главная причина".to_string()];
+        remember_shutdown_error(&mut seen, Ok::<(), &str>(()));
+        assert_eq!(seen, ["главная причина"]);
     }
 
     #[test]
