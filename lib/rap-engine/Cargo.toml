@@ -4,9 +4,8 @@ version = "0.4.4"
 edition = "2024"
 
 [dependencies]
-tokio.workspace = true
 anyhow.workspace = true
-rodio.workspace = true
 symphonia.workspace = true
 ogg.workspace = true
 rusty-opus.workspace = true
+cpal = "0.18.2"

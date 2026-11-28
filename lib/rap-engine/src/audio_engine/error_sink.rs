@@ -52,4 +52,22 @@ mod tests {
         sink.report("причина декодирования");
         assert_eq!(sink.take().as_deref(), Some("причина декодирования"));
     }
+
+    #[test]
+    fn clones_share_the_same_slot() {
+        let sink = DecodeErrorSink::default();
+        let clone = sink.clone();
+        sink.report("общий");
+        assert_eq!(clone.take().as_deref(), Some("общий"));
+        assert_eq!(sink.take(), None);
+    }
+
+    #[test]
+    fn can_report_after_take() {
+        let sink = DecodeErrorSink::default();
+        sink.report("первая");
+        assert_eq!(sink.take().as_deref(), Some("первая"));
+        sink.report("вторая");
+        assert_eq!(sink.take().as_deref(), Some("вторая"));
+    }
 }

@@ -1,38 +1,561 @@
 use super::commands::AudioCmd;
 use super::error_sink::DecodeErrorSink;
+use super::output;
+use super::source::PcmSource;
 use super::source_factory;
 use super::status::EngineStatus;
 
-use anyhow::{Context, anyhow};
-use std::num::NonZero;
+use anyhow::anyhow;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{mpsc as tokio_mpsc, watch};
 
-use rodio::Player;
-use rodio::cpal::traits::HostTrait;
-use rodio::stream::DeviceSinkBuilder;
-
-// Длительность плавного изменения громкости (фейд-вход/выход).
 const FADE: Duration = Duration::from_millis(40);
-// Число шагов фейда.
 const FADE_STEPS: u32 = 12;
+const TICK: Duration = Duration::from_millis(50);
 
-// Плавно (но быстро) меняет громкость плеера от текущей к `target`.
-// Вызывается только из потока движка.
-async fn fade_to(player: &Player, target: f32) {
-    let from = player.volume();
+struct Playback {
+    source: Option<Box<dyn PcmSource + Send>>,
+    gain: f32,
+    paused: bool,
+    pos_frames: u64,
+    source_rate: u32,
+    source_channels: u16,
+    // Фракционная позиция для линейной интерполяции при ресемплинге.
+    resample_frac: f64,
+    // Последний кадр источника (interleaved) для интерполяции.
+    last_frame: Vec<f32>,
+    next_frame: Vec<f32>,
+    next_frame_valid: bool,
+    finished: bool,
+}
+
+impl Playback {
+    fn new() -> Self {
+        Self {
+            source: None,
+            gain: 1.0,
+            paused: false,
+            pos_frames: 0,
+            source_rate: 48000,
+            source_channels: 2,
+            resample_frac: 0.0,
+            last_frame: Vec::new(),
+            next_frame: Vec::new(),
+            next_frame_valid: false,
+            finished: true,
+        }
+    }
+
+    fn set_source(&mut self, source: Box<dyn PcmSource + Send>) {
+        self.source_rate = source.sample_rate().max(1);
+        self.source_channels = source.channels().max(1);
+        self.pos_frames = 0;
+        self.resample_frac = 0.0;
+        self.last_frame = vec![0.0; self.source_channels as usize];
+        self.next_frame = vec![0.0; self.source_channels as usize];
+        self.next_frame_valid = false;
+        self.finished = false;
+        self.source = Some(source);
+        self.prime_resampler();
+    }
+
+    fn clear_source(&mut self) {
+        self.source = None;
+        self.finished = true;
+        self.pos_frames = 0;
+        self.resample_frac = 0.0;
+        self.next_frame_valid = false;
+    }
+
+    fn prime_resampler(&mut self) {
+        if let Some(frame) = self.read_source_frame() {
+            self.last_frame = frame.clone();
+            self.next_frame = frame;
+            self.next_frame_valid = true;
+        } else {
+            self.finished = true;
+            self.next_frame_valid = false;
+        }
+    }
+
+    fn read_source_frame(&mut self) -> Option<Vec<f32>> {
+        let src = self.source.as_mut()?;
+        let ch = self.source_channels as usize;
+        let mut frame = Vec::with_capacity(ch);
+        for _ in 0..ch {
+            let s = src.next_sample()?;
+            frame.push(s);
+        }
+        Some(frame)
+    }
+
+    fn output_position(&self, out_rate: u32) -> Duration {
+        if out_rate == 0 {
+            return Duration::ZERO;
+        }
+        // Позиция по фактически выданным кадрам источника.
+        let secs = self.pos_frames as f64 / self.source_rate as f64;
+        Duration::from_secs_f64(secs.max(0.0))
+    }
+
+    fn fill_output(&mut self, data: &mut [f32], out_rate: u32, out_channels: u16) {
+        let out_ch = out_channels.max(1) as usize;
+        let frames = data.len() / out_ch;
+        for i in 0..frames {
+            let sample_frame = if self.paused || self.finished || self.source.is_none() {
+                None
+            } else {
+                self.next_output_frame(out_rate)
+            };
+
+            for c in 0..out_ch {
+                let v = match &sample_frame {
+                    Some(frame) => {
+                        let src_c = if c < frame.len() { c } else { 0 };
+                        frame[src_c] * self.gain
+                    }
+                    None => 0.0,
+                };
+                data[i * out_ch + c] = v.clamp(-1.0, 1.0);
+            }
+        }
+        for s in &mut data[frames * out_ch..] {
+            *s = 0.0;
+        }
+    }
+
+    fn next_output_frame(&mut self, out_rate: u32) -> Option<Vec<f32>> {
+        if !self.next_frame_valid {
+            self.finished = true;
+            return None;
+        }
+
+        let src_rate = self.source_rate as f64;
+        let out_rate_f = out_rate.max(1) as f64;
+        let step = src_rate / out_rate_f;
+        let ch = self.source_channels as usize;
+        let frac = self.resample_frac;
+        let mut frame = vec![0.0f32; ch];
+        for (c, sample) in frame.iter_mut().enumerate().take(ch) {
+            let a = self.last_frame.get(c).copied().unwrap_or(0.0);
+            let b = self.next_frame.get(c).copied().unwrap_or(a);
+            *sample = a + (b - a) * frac as f32;
+        }
+
+        self.resample_frac += step;
+        while self.resample_frac >= 1.0 {
+            self.resample_frac -= 1.0;
+            self.pos_frames = self.pos_frames.saturating_add(1);
+            self.last_frame = std::mem::take(&mut self.next_frame);
+            if let Some(next) = self.read_source_frame() {
+                self.next_frame = next;
+                self.next_frame_valid = true;
+            } else {
+                self.next_frame = vec![0.0; ch];
+                self.next_frame_valid = false;
+                self.finished = true;
+                break;
+            }
+        }
+
+        Some(frame)
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> anyhow::Result<()> {
+        let Some(src) = self.source.as_mut() else {
+            return Ok(());
+        };
+        src.try_seek(pos)?;
+        self.pos_frames = (pos.as_secs_f64() * self.source_rate as f64) as u64;
+        self.resample_frac = 0.0;
+        self.finished = false;
+        self.prime_resampler();
+        Ok(())
+    }
+}
+
+struct Shared {
+    playback: Mutex<Playback>,
+    status: Arc<Mutex<EngineStatus>>,
+    out_rate: Mutex<u32>,
+}
+
+fn fade_to(shared: &Arc<Shared>, target: f32) {
+    let from = {
+        let p = shared.playback.lock().unwrap_or_else(|e| e.into_inner());
+        p.gain
+    };
     if (from - target).abs() < 1e-4 {
         return;
     }
     for i in 1..=FADE_STEPS {
         let t = i as f32 / FADE_STEPS as f32;
-        player.set_volume(from + (target - from) * t);
-        tokio::time::sleep(FADE / FADE_STEPS).await;
+        let g = from + (target - from) * t;
+        shared
+            .playback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .gain = g;
+        std::thread::sleep(FADE / FADE_STEPS);
     }
-    player.set_volume(target);
+    shared
+        .playback
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .gain = target;
 }
 
-// Цель относительной перемотки: от текущей позиции с насыщением по нулю.
+fn publish_status(shared: &Arc<Shared>, errors: &[String]) {
+    let (pos, is_paused, gain, is_empty) = {
+        let p = shared.playback.lock().unwrap_or_else(|e| e.into_inner());
+        let out_rate = *shared.out_rate.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = p.output_position(out_rate.max(p.source_rate));
+        (pos, p.paused, p.gain, p.finished || p.source.is_none())
+    };
+    let mut st = shared.status.lock().unwrap_or_else(|e| e.into_inner());
+    *st = EngineStatus {
+        position: pos,
+        is_paused,
+        volume: gain,
+        is_empty,
+        error: (!errors.is_empty()).then(|| errors.join("; ")),
+    };
+}
+
+fn remember_error(errors: &mut Vec<String>, message: String) {
+    if !errors.contains(&message) {
+        errors.push(message);
+    }
+}
+
+fn merge_decode_error(errors: &mut Vec<String>, sink: &DecodeErrorSink) {
+    if let Some(message) = sink.take() {
+        remember_error(errors, message);
+    }
+}
+
+fn handle_command(
+    cmd: AudioCmd,
+    shared: &Arc<Shared>,
+    target_gain: &mut f32,
+    errors: &mut Vec<String>,
+    decode_errors: &mut DecodeErrorSink,
+) {
+    match cmd {
+        AudioCmd::Play { path, channels } => {
+            *decode_errors = DecodeErrorSink::default();
+            match source_factory::open_source_with_errors(&path, channels, decode_errors.clone()) {
+                Ok(src) => {
+                    fade_to(shared, 0.0);
+                    {
+                        let mut p = shared.playback.lock().unwrap_or_else(|e| e.into_inner());
+                        p.set_source(src);
+                        p.paused = false;
+                        p.gain = 0.0;
+                    }
+                    fade_to(shared, *target_gain);
+                    errors.clear();
+                }
+                Err(e) => remember_error(errors, format!("{e:#}")),
+            }
+        }
+        AudioCmd::PlayPaused {
+            path,
+            channels,
+            seek_secs,
+        } => {
+            *decode_errors = DecodeErrorSink::default();
+            match source_factory::open_source_with_errors(&path, channels, decode_errors.clone()) {
+                Ok(src) => {
+                    fade_to(shared, 0.0);
+                    {
+                        let mut p = shared.playback.lock().unwrap_or_else(|e| e.into_inner());
+                        p.set_source(src);
+                        p.paused = true;
+                        p.gain = 0.0;
+                        if seek_secs > 0
+                            && let Err(e) = p.try_seek(Duration::from_secs(seek_secs))
+                        {
+                            remember_error(errors, format!("{e:#}"));
+                        }
+                    }
+                    errors.clear();
+                }
+                Err(e) => remember_error(errors, format!("{e:#}")),
+            }
+        }
+        AudioCmd::Stop => {
+            fade_to(shared, 0.0);
+            {
+                let mut p = shared.playback.lock().unwrap_or_else(|e| e.into_inner());
+                p.clear_source();
+                p.paused = false;
+            }
+            *decode_errors = DecodeErrorSink::default();
+            errors.clear();
+        }
+        AudioCmd::Pause => {
+            fade_to(shared, 0.0);
+            shared
+                .playback
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .paused = true;
+        }
+        AudioCmd::Resume => {
+            shared
+                .playback
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .paused = false;
+            fade_to(shared, *target_gain);
+        }
+        AudioCmd::Volume(v) => {
+            *target_gain = v;
+            shared
+                .playback
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .gain = v;
+        }
+        AudioCmd::Seek(d) => {
+            let res = shared
+                .playback
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .try_seek(d);
+            if let Err(e) = res {
+                remember_error(errors, format!("{e:#}"));
+            }
+        }
+        AudioCmd::SeekRelative(offset) => {
+            let cur = {
+                let p = shared.playback.lock().unwrap_or_else(|e| e.into_inner());
+                let secs = p.pos_frames as f64 / p.source_rate.max(1) as f64;
+                Duration::from_secs_f64(secs.max(0.0))
+            };
+            let target = seek_target(cur, offset);
+            let res = shared
+                .playback
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .try_seek(target);
+            if let Err(e) = res {
+                remember_error(errors, format!("{e:#}"));
+            }
+        }
+    }
+}
+
+fn engine_loop(cmd_rx: Receiver<AudioCmd>, shared: Arc<Shared>, shutdown: Arc<AtomicBool>) {
+    let mut target_gain: f32 = 1.0;
+    let mut errors: Vec<String> = Vec::new();
+    let mut decode_errors = DecodeErrorSink::default();
+
+    while !shutdown.load(Ordering::Relaxed) {
+        match cmd_rx.recv_timeout(TICK) {
+            Ok(cmd) => {
+                handle_command(
+                    cmd,
+                    &shared,
+                    &mut target_gain,
+                    &mut errors,
+                    &mut decode_errors,
+                );
+                merge_decode_error(&mut errors, &decode_errors);
+                publish_status(&shared, &errors);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                merge_decode_error(&mut errors, &decode_errors);
+                publish_status(&shared, &errors);
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+pub struct AudioEngine {
+    cmd_tx: SyncSender<AudioCmd>,
+    status: Arc<Mutex<EngineStatus>>,
+    shutdown: Arc<AtomicBool>,
+    task_handle: Option<std::thread::JoinHandle<()>>,
+    _output: output::OutputStream,
+}
+
+impl AudioEngine {
+    pub fn new() -> anyhow::Result<Self> {
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<AudioCmd>(64);
+        let status = Arc::new(Mutex::new(EngineStatus::default()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let shared = Arc::new(Shared {
+            playback: Mutex::new(Playback::new()),
+            status: status.clone(),
+            out_rate: Mutex::new(48000),
+        });
+
+        let shared_for_cb = shared.clone();
+        let output = output::open_default_output(
+            48000,
+            2,
+            Box::new(move |data: &mut [f32], rate: u32, channels: u16| {
+                *shared_for_cb
+                    .out_rate
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = rate;
+                let mut p = shared_for_cb
+                    .playback
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                p.fill_output(data, rate, channels);
+            }),
+        )?;
+
+        let shared_for_thread = shared.clone();
+        let shutdown_for_thread = shutdown.clone();
+        let task_handle = std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                engine_loop(cmd_rx, shared_for_thread.clone(), shutdown_for_thread);
+            }));
+            if let Err(payload) = result {
+                let message = if let Some(s) = payload.downcast_ref::<&str>() {
+                    (*s).to_string()
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "неизвестная паника".to_string()
+                };
+                let mut slot = shared_for_thread
+                    .status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                slot.error = Some(format!("движок остановлен: {message}"));
+            }
+        });
+
+        Ok(Self {
+            cmd_tx,
+            status,
+            shutdown,
+            task_handle: Some(task_handle),
+            _output: output,
+        })
+    }
+
+    pub fn play(&self, path: &str) -> anyhow::Result<()> {
+        self.cmd_tx
+            .send(AudioCmd::Play {
+                path: path.to_string(),
+                channels: 2,
+            })
+            .map_err(|_| anyhow!("движок не принял команду play"))
+    }
+
+    pub fn stop(&self) -> anyhow::Result<()> {
+        self.cmd_tx
+            .send(AudioCmd::Stop)
+            .map_err(|_| anyhow!("движок не принял команду stop"))
+    }
+
+    pub fn play_paused(&self, path: &str, seek_secs: u64) -> anyhow::Result<()> {
+        self.cmd_tx
+            .send(AudioCmd::PlayPaused {
+                path: path.to_string(),
+                channels: 2,
+                seek_secs,
+            })
+            .map_err(|_| anyhow!("движок не принял команду play_paused"))
+    }
+
+    pub fn pause(&self) -> anyhow::Result<()> {
+        self.cmd_tx
+            .send(AudioCmd::Pause)
+            .map_err(|_| anyhow!("движок не принял команду pause"))
+    }
+
+    pub fn resume(&self) -> anyhow::Result<()> {
+        self.cmd_tx
+            .send(AudioCmd::Resume)
+            .map_err(|_| anyhow!("движок не принял команду resume"))
+    }
+
+    fn status_snapshot(&self) -> EngineStatus {
+        self.status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.status_snapshot().is_paused
+    }
+    pub fn is_empty(&self) -> bool {
+        self.status_snapshot().is_empty
+    }
+    pub fn get_current_pos(&self) -> u64 {
+        self.status_snapshot().position.as_secs()
+    }
+
+    pub fn get_volume(&self) -> f32 {
+        gain_to_volume(self.status_snapshot().volume)
+    }
+
+    pub fn error(&self) -> Option<String> {
+        self.status_snapshot().error
+    }
+
+    pub fn set_volume(&self, vol: f32) -> anyhow::Result<()> {
+        self.cmd_tx
+            .send(AudioCmd::Volume(volume_to_gain(vol)))
+            .map_err(|_| anyhow!("движок не принял команду set_volume"))
+    }
+
+    pub fn seek_to(&self, seconds: u64) -> anyhow::Result<()> {
+        self.cmd_tx
+            .send(AudioCmd::Seek(Duration::from_secs(seconds)))
+            .map_err(|_| anyhow!("движок не принял команду seek_to"))
+    }
+
+    pub fn seek_relative(&self, offset_secs: i64) -> anyhow::Result<()> {
+        self.cmd_tx
+            .send(AudioCmd::SeekRelative(offset_secs))
+            .map_err(|_| anyhow!("движок не принял команду seek_relative"))
+    }
+
+    pub fn shutdown(&mut self) -> anyhow::Result<()> {
+        self.shutdown.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.task_handle.take()
+            && handle.join().is_err()
+        {
+            return Err(anyhow!("поток движка завершился паникой"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AudioEngine {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.task_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+pub fn gain_to_volume(gain: f32) -> f32 {
+    if gain <= 0.0 {
+        return 0.0;
+    }
+    (f32::ln(gain * (f32::exp(5.0) - 1.0) + 1.0) / 5.0).clamp(0.0, 1.0)
+}
+
+pub fn volume_to_gain(vol: f32) -> f32 {
+    let v = vol.clamp(0.0, 1.0);
+    (f32::exp(v * 5.0) - 1.0) / (f32::exp(5.0) - 1.0)
+}
+
 fn seek_target(current: Duration, offset: i64) -> Duration {
     if offset >= 0 {
         current.saturating_add(Duration::from_secs(offset as u64))
@@ -41,345 +564,240 @@ fn seek_target(current: Duration, offset: i64) -> Duration {
     }
 }
 
-// Запоминаем каждую причину один раз: успешная команда громкости/паузы
-// не должна стирать ошибку декодирования, а повторный опрос — дублировать её.
-fn remember_error(errors: &mut Vec<String>, message: String) {
-    if !errors.contains(&message) {
-        errors.push(message);
-    }
-}
-
-// Публикует статус со всеми накопленными причинами.
-fn publish_status(
-    status_tx: &watch::Sender<EngineStatus>,
-    player: &Player,
-    errors: &[String],
-) -> anyhow::Result<()> {
-    status_tx
-        .send(EngineStatus {
-            position: player.get_pos(),
-            is_paused: player.is_paused(),
-            volume: player.volume(),
-            is_empty: player.empty(),
-            error: (!errors.is_empty()).then(|| errors.join("; ")),
-        })
-        .map_err(|_| anyhow!("получатель статуса закрыт"))
-}
-
-// Забираем ошибку декодирования и добавляем к уже накопленным, а не
-// перезаписываем предыдущую (иначе теряется причина seeks/открытия файла).
-fn merge_decode_error(errors: &mut Vec<String>, sink: &DecodeErrorSink) {
-    if let Some(message) = sink.take() {
-        remember_error(errors, message);
-    }
-}
-
-// Цикл обработки команд движка. Нефатальные ошибки (файл, seek) пишутся
-// в статус и не прерывают цикл. Цикл умирает только если закрыт канал
-// статуса или интерфейс — continuing в таком состоянии невозможно.
-async fn engine_loop(
-    mut cmd_rx: tokio_mpsc::Receiver<AudioCmd>,
-    status_tx: watch::Sender<EngineStatus>,
-    mut shutdown_rx: watch::Receiver<bool>,
-    player: Player,
-) -> anyhow::Result<()> {
-    // Громкость, которую выставил пользователь: после фейдов
-    // плеер возвращается именно к ней.
-    let mut target_gain: f32 = 1.0;
-    let mut errors: Vec<String> = Vec::new();
-    // Каждый новый трек получает чистый слот ошибок декодирования.
-    let mut decode_errors = DecodeErrorSink::default();
-
-    // Таймер статуса живёт вне select: в отличие от sleep(), который
-    // пересоздаётся на каждой команде, interval срабатывает строго
-    // каждые 50 мс даже при плотном потоке команд (зажатая клавиша).
-    let mut status_timer = tokio::time::interval(Duration::from_millis(50));
-
-    loop {
-        tokio::select! {
-            // Команды от UI
-            Some(cmd) = cmd_rx.recv() => {
-                match cmd {
-                    AudioCmd::Play { path, channels } => {
-                        decode_errors = DecodeErrorSink::default();
-                        match source_factory::open_source_with_errors(
-                            &path,
-                            channels,
-                            decode_errors.clone(),
-                        )
-                        .await
-                        {
-                            Ok(src) => {
-                                // Сначала плавно гасим старый трек, чтобы не было щелчка
-                                fade_to(&player, 0.0).await;
-                                player.stop();
-                                player.append(src);
-                                player.play();
-                                // И плавно поднимаем громкость нового трека
-                                fade_to(&player, target_gain).await;
-                                // Новый трек начинается с чистого слота.
-                                errors.clear();
-                            }
-                            Err(e) => remember_error(&mut errors, format!("{e:#}")),
-                        }
-                    }
-                    AudioCmd::PlayPaused { path, channels, seek_secs } => {
-                        decode_errors = DecodeErrorSink::default();
-                        match source_factory::open_source_with_errors(
-                            &path,
-                            channels,
-                            decode_errors.clone(),
-                        )
-                        .await
-                        {
-                            Ok(src) => {
-                                fade_to(&player, 0.0).await;
-                                // Пауза ставится ДО добавления источника: трек
-                                // добавляется уже в паузе и не успевает зазвучать.
-                                player.pause();
-                                player.stop();
-                                player.append(src);
-                                // Это новый трек: старые причины к нему не относятся.
-                                errors.clear();
-                                if seek_secs > 0
-                                    && let Err(e) = player
-                                        .try_seek(Duration::from_secs(seek_secs))
-                                        .context("не удалось перемотать на старте")
-                                {
-                                    remember_error(&mut errors, format!("{e:#}"));
-                                }
-                            }
-                            Err(e) => remember_error(&mut errors, format!("{e:#}")),
-                        }
-                    }
-                    AudioCmd::Stop => {
-                        fade_to(&player, 0.0).await;
-                        player.stop();
-                        decode_errors = DecodeErrorSink::default();
-                        errors.clear();
-                    }
-                    // Успешные Pause/Resume/Volume не «исправляют» уже
-                    // показанную ошибку декодирования — оставляем её.
-                    AudioCmd::Pause => {
-                        fade_to(&player, 0.0).await;
-                        player.pause();
-                    }
-                    AudioCmd::Resume => {
-                        player.play();
-                        fade_to(&player, target_gain).await;
-                    }
-                    AudioCmd::Volume(v) => {
-                        target_gain = v;
-                        player.set_volume(v);
-                    }
-                    AudioCmd::Seek(d) => {
-                        // Плохая перемотка не убивает цикл: ошибка уходит в статус.
-                        if let Err(e) = player.try_seek(d).context("не удалось перемотать") {
-                            remember_error(&mut errors, format!("{e:#}"));
-                        }
-                    }
-                    AudioCmd::SeekRelative(offset) => {
-                        // Считаем от реальной позиции плеера в его же потоке:
-                        // при зажатой клавише повторные сдвиги не «застревают»
-                        // на устаревшей позиции из статуса.
-                        let target = seek_target(player.get_pos(), offset);
-                        if let Err(e) = player.try_seek(target).context("не удалось перемотать") {
-                            remember_error(&mut errors, format!("{e:#}"));
-                        }
-                    }
-                }
-                // Сразу публикуем новый статус, не дожидаясь тика.
-                merge_decode_error(&mut errors, &decode_errors);
-                publish_status(&status_tx, &player, &errors)?;
-            }
-            // Сигнал завершения
-            Ok(()) = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    player.stop();
-                    break;
-                }
-            }
-            // Периодическое обновление статуса (50 мс — полоска
-            // прогресса движется плавно, в т.ч. при зажатой перемотке)
-            _ = status_timer.tick() => {
-                merge_decode_error(&mut errors, &decode_errors);
-                publish_status(&status_tx, &player, &errors)?;
-            }
-        }
-    }
-    // Даём время на освобождение аудиоустройства
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    Ok(())
-}
-
-pub struct AudioEngine {
-    cmd_tx: tokio_mpsc::Sender<AudioCmd>,
-    status_rx: watch::Receiver<EngineStatus>,
-    shutdown_tx: watch::Sender<bool>,
-    task_handle: Option<tokio::task::JoinHandle<()>>,
-}
-
-impl AudioEngine {
-    // Создаёт движок. Ошибки устройства/аудиовыхода возвращаются наружу,
-    // а не паникуют: вызывающий может показать их пользователю.
-    // Открытие аудиоустройства — блокирующая операция, поэтому оно
-    // выполняется синхронно здесь, а не внутри задачи.
-    pub fn new() -> anyhow::Result<Self> {
-        let (cmd_tx, cmd_rx) = tokio_mpsc::channel::<AudioCmd>(64);
-        let (status_tx, status_rx) = watch::channel(EngineStatus::default());
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-        let host = rodio::cpal::default_host();
-        let device = host
-            .default_output_device()
-            .context("аудиоустройство вывода не найдено")?;
-
-        let mut stream = DeviceSinkBuilder::from_device(device)
-            .context("не удалось создать конструктор аудиопотока")?
-            .with_sample_rate(NonZero::new(48000).unwrap())
-            .open_sink_or_fallback()
-            .map_err(|e| anyhow!("не удалось открыть аудиовыход: {e}"))?;
-
-        stream.log_on_drop(false);
-
-        let player = Player::connect_new(stream.mixer());
-
-        let fatal_tx = status_tx.clone();
-        let task_handle = tokio::spawn(async move {
-            if let Err(e) = engine_loop(cmd_rx, status_tx, shutdown_rx, player).await {
-                // Фатальная ошибка тоже должна быть видна интерфейсу.
-                fatal_tx.send_modify(|status| {
-                    status.error = Some(format!("движок остановлен: {e:#}"));
-                });
-            }
-            // stream удерживается задачей; умирает вместе с ней
-            drop(stream);
-        });
-
-        Ok(Self {
-            cmd_tx,
-            status_rx,
-            shutdown_tx,
-            task_handle: Some(task_handle),
-        })
-    }
-
-    // --- ПУБЛИЧНЫЕ МЕТОДЫ ---
-
-    pub async fn play(&self, path: &str) -> anyhow::Result<()> {
-        self.cmd_tx
-            .send(AudioCmd::Play {
-                path: path.to_string(),
-                channels: 2,
-            })
-            .await
-            .map_err(|_| anyhow!("движок не принял команду play"))
-    }
-
-    pub async fn stop(&self) -> anyhow::Result<()> {
-        self.cmd_tx
-            .send(AudioCmd::Stop)
-            .await
-            .map_err(|_| anyhow!("движок не принял команду stop"))
-    }
-
-    // Запуск трека сразу на паузе (для продолжения с сохранённой позиции).
-    pub async fn play_paused(&self, path: &str, seek_secs: u64) -> anyhow::Result<()> {
-        self.cmd_tx
-            .send(AudioCmd::PlayPaused {
-                path: path.to_string(),
-                channels: 2,
-                seek_secs,
-            })
-            .await
-            .map_err(|_| anyhow!("движок не принял команду play_paused"))
-    }
-
-    pub async fn pause(&self) -> anyhow::Result<()> {
-        self.cmd_tx
-            .send(AudioCmd::Pause)
-            .await
-            .map_err(|_| anyhow!("движок не принял команду pause"))
-    }
-
-    pub async fn resume(&self) -> anyhow::Result<()> {
-        self.cmd_tx
-            .send(AudioCmd::Resume)
-            .await
-            .map_err(|_| anyhow!("движок не принял команду resume"))
-    }
-
-    pub fn is_paused(&self) -> bool {
-        self.status_rx.borrow().is_paused
-    }
-    pub fn is_empty(&self) -> bool {
-        self.status_rx.borrow().is_empty
-    }
-    pub fn get_current_pos(&self) -> u64 {
-        self.status_rx.borrow().position.as_secs()
-    }
-
-    pub fn get_volume(&self) -> f32 {
-        gain_to_volume(self.status_rx.borrow().volume)
-    }
-
-    // Нефатальная ошибка последней команды (или фатальная ошибка цикла).
-    pub fn error(&self) -> Option<String> {
-        self.status_rx.borrow().error.clone()
-    }
-
-    pub async fn set_volume(&self, vol: f32) -> anyhow::Result<()> {
-        self.cmd_tx
-            .send(AudioCmd::Volume(volume_to_gain(vol)))
-            .await
-            .map_err(|_| anyhow!("движок не принял команду set_volume"))
-    }
-
-    pub async fn seek_to(&self, seconds: u64) -> anyhow::Result<()> {
-        self.cmd_tx
-            .send(AudioCmd::Seek(Duration::from_secs(seconds)))
-            .await
-            .map_err(|_| anyhow!("движок не принял команду seek_to"))
-    }
-
-    pub async fn seek_relative(&self, offset_secs: i64) -> anyhow::Result<()> {
-        self.cmd_tx
-            .send(AudioCmd::SeekRelative(offset_secs))
-            .await
-            .map_err(|_| anyhow!("движок не принял команду seek_relative"))
-    }
-
-    // Сигнализирует движку о завершении работы и ждёт его остановки.
-    pub async fn shutdown(&mut self) -> anyhow::Result<()> {
-        self.shutdown_tx
-            .send(true)
-            .map_err(|_| anyhow!("движок уже остановлен"))?;
-        if let Some(handle) = self.task_handle.take() {
-            tokio::time::timeout(Duration::from_secs(2), handle)
-                .await
-                .map_err(|_| anyhow!("движок не остановился за 2 секунды"))??;
-        }
-        Ok(())
-    }
-}
-
-// Конвертирует gain (0..1 у rodio) в «человеческий» уровень громкости 0..1.
-pub fn gain_to_volume(gain: f32) -> f32 {
-    if gain <= 0.0 {
-        return 0.0;
-    }
-    (f32::ln(gain * (f32::exp(5.0) - 1.0) + 1.0) / 5.0).clamp(0.0, 1.0)
-}
-
-// Конвертирует «человеческий» уровень громкости 0..1 в gain для rodio.
-pub fn volume_to_gain(vol: f32) -> f32 {
-    let v = vol.clamp(0.0, 1.0);
-    (f32::exp(v * 5.0) - 1.0) / (f32::exp(5.0) - 1.0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestSource {
+        samples: Vec<f32>,
+        rate: u32,
+        channels: u16,
+        pos: usize,
+    }
+
+    impl TestSource {
+        fn new(samples: Vec<f32>, rate: u32, channels: u16) -> Self {
+            Self {
+                samples,
+                rate,
+                channels,
+                pos: 0,
+            }
+        }
+    }
+
+    impl PcmSource for TestSource {
+        fn channels(&self) -> u16 {
+            self.channels
+        }
+
+        fn sample_rate(&self) -> u32 {
+            self.rate
+        }
+
+        fn next_sample(&mut self) -> Option<f32> {
+            let sample = *self.samples.get(self.pos)?;
+            self.pos += 1;
+            Some(sample)
+        }
+
+        fn try_seek(&mut self, pos: Duration) -> anyhow::Result<()> {
+            let frame = (pos.as_secs_f64() * self.rate as f64) as usize;
+            self.pos = frame
+                .saturating_mul(self.channels as usize)
+                .min(self.samples.len());
+            Ok(())
+        }
+    }
+
+    fn playback_with(source: TestSource) -> Playback {
+        let mut playback = Playback::new();
+        playback.set_source(Box::new(source));
+        playback
+    }
+
+    fn fill(playback: &mut Playback, rate: u32, channels: u16, frames: usize) -> Vec<f32> {
+        let mut data = vec![0.0; frames * channels as usize];
+        playback.fill_output(&mut data, rate, channels);
+        data
+    }
+
+    #[test]
+    fn no_source_is_silent() {
+        let mut playback = Playback::new();
+        assert_eq!(fill(&mut playback, 48000, 2, 3), vec![0.0; 6]);
+    }
+
+    #[test]
+    fn empty_source_is_silent_and_finished() {
+        let mut playback = playback_with(TestSource::new(Vec::new(), 48000, 2));
+        assert!(playback.finished);
+        assert_eq!(fill(&mut playback, 48000, 2, 4), vec![0.0; 8]);
+    }
+
+    #[test]
+    fn finished_source_stays_silent() {
+        let mut playback = playback_with(TestSource::new(vec![1.0], 48000, 1));
+        assert_eq!(fill(&mut playback, 48000, 1, 4), vec![1.0, 0.0, 0.0, 0.0]);
+        assert!(playback.finished);
+    }
+
+    #[test]
+    fn gain_is_applied_and_clamped() {
+        let mut playback = playback_with(TestSource::new(vec![0.5], 48000, 1));
+        playback.gain = 4.0;
+        assert_eq!(fill(&mut playback, 48000, 1, 2), vec![1.0, 0.0]);
+    }
+
+    #[test]
+    fn paused_playback_writes_silence_without_consuming_source() {
+        let mut playback = playback_with(TestSource::new(vec![1.0; 1024], 48000, 1));
+        playback.paused = true;
+        assert_eq!(fill(&mut playback, 48000, 1, 16), vec![0.0; 16]);
+        assert_eq!(playback.output_position(48000), Duration::ZERO);
+        assert!(!playback.finished);
+    }
+
+    #[test]
+    fn position_uses_source_rate_and_ignores_output_rate() {
+        let mut playback = playback_with(TestSource::new(vec![0.0; 96_000], 48000, 1));
+        fill(&mut playback, 48000, 1, 4800);
+        assert!(
+            (playback.output_position(48000).as_secs_f64() - 0.1).abs() < 1e-9,
+            "pos={:?}",
+            playback.output_position(48000)
+        );
+        assert_eq!(
+            playback.output_position(48000),
+            playback.output_position(999_999)
+        );
+    }
+
+    #[test]
+    fn seek_resets_position_and_primes_source() {
+        let samples = (0..96_000).map(|i| i as f32 / 96_000.0).collect();
+        let mut playback = playback_with(TestSource::new(samples, 48000, 1));
+        fill(&mut playback, 48000, 1, 100);
+
+        playback.try_seek(Duration::from_secs(1)).unwrap();
+        assert!((playback.output_position(48000).as_secs_f64() - 1.0).abs() < 1e-9);
+        assert_eq!(fill(&mut playback, 48000, 1, 1), vec![0.5]);
+    }
+
+    #[test]
+    fn stereo_frames_stay_interleaved() {
+        let mut playback = playback_with(TestSource::new(
+            vec![0.5, -0.5, 1.0, -1.0, 0.25, -0.25],
+            48000,
+            2,
+        ));
+        assert_eq!(
+            fill(&mut playback, 48000, 2, 3),
+            vec![0.5, -0.5, 0.5, -0.5, 1.0, -1.0]
+        );
+    }
+
+    #[test]
+    fn mono_source_is_duplicated_to_both_output_channels() {
+        let mut playback = playback_with(TestSource::new(vec![0.5, 0.25, 0.125], 48000, 1));
+        assert_eq!(
+            fill(&mut playback, 48000, 2, 3),
+            vec![0.5, 0.5, 0.5, 0.5, 0.25, 0.25]
+        );
+    }
+
+    #[test]
+    fn partial_frame_tail_is_zeroed() {
+        let mut playback = playback_with(TestSource::new(vec![1.0, 1.0], 48000, 2));
+        let mut data = vec![1.0; 5];
+        playback.fill_output(&mut data, 48000, 2);
+        assert_eq!(data, vec![1.0, 1.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn clear_source_resets_state() {
+        let mut playback = playback_with(TestSource::new(vec![0.0; 1024], 48000, 1));
+        fill(&mut playback, 48000, 1, 10);
+        assert!(playback.pos_frames > 0);
+
+        playback.clear_source();
+        assert!(playback.source.is_none());
+        assert!(playback.finished);
+        assert_eq!(playback.pos_frames, 0);
+        assert_eq!(playback.resample_frac, 0.0);
+        assert!(!playback.next_frame_valid);
+        assert_eq!(fill(&mut playback, 48000, 1, 4), vec![0.0; 4]);
+    }
+
+    #[test]
+    fn seek_without_source_is_noop() {
+        let mut playback = Playback::new();
+        playback.try_seek(Duration::from_secs(5)).unwrap();
+        assert_eq!(playback.pos_frames, 0);
+        assert!(playback.finished);
+    }
+
+    #[test]
+    fn seek_past_end_is_silent() {
+        let mut playback = playback_with(TestSource::new(vec![1.0], 48000, 1));
+        playback.try_seek(Duration::from_secs(10)).unwrap();
+        assert!(playback.finished);
+        assert_eq!(playback.output_position(48000), Duration::from_secs(10));
+        assert_eq!(fill(&mut playback, 48000, 1, 2), vec![0.0, 0.0]);
+    }
+
+    #[test]
+    fn zero_output_rate_reports_zero_position() {
+        let mut playback = playback_with(TestSource::new(vec![0.0; 1024], 48000, 1));
+        fill(&mut playback, 48000, 1, 100);
+        assert_eq!(playback.output_position(0), Duration::ZERO);
+    }
+
+    #[test]
+    fn same_rate_duplicates_first_frame() {
+        let mut playback = playback_with(TestSource::new(vec![0.0, 0.5, 1.0], 48000, 1));
+        assert_eq!(fill(&mut playback, 48000, 1, 4), vec![0.0, 0.0, 0.5, 0.0]);
+    }
+
+    #[test]
+    fn downsampling_advances_by_output_step() {
+        let samples: Vec<f32> = (0..64).map(|i| i as f32 / 64.0).collect();
+        let mut playback = playback_with(TestSource::new(samples, 48000, 1));
+        assert_eq!(
+            fill(&mut playback, 24000, 1, 3),
+            vec![0.0, 1.0 / 64.0, 3.0 / 64.0]
+        );
+        assert!(!playback.finished);
+    }
+
+    #[test]
+    fn upsampling_interpolates_between_frames() {
+        let mut playback = playback_with(TestSource::new(vec![0.0, 1.0, 2.0], 24000, 1));
+        assert_eq!(fill(&mut playback, 48000, 1, 4), vec![0.0, 0.0, 0.0, 0.5]);
+    }
+
+    #[test]
+    fn zero_output_channels_is_safe() {
+        let mut playback = playback_with(TestSource::new(vec![1.0], 48000, 1));
+        let mut data: Vec<f32> = Vec::new();
+        playback.fill_output(&mut data, 48000, 0);
+        assert!(data.is_empty());
+    }
+
+    #[test]
+    fn unpause_resumes_from_same_position() {
+        let mut playback = playback_with(TestSource::new(vec![1.0, 2.0], 48000, 1));
+        playback.paused = true;
+        assert_eq!(fill(&mut playback, 48000, 1, 2), vec![0.0, 0.0]);
+        playback.paused = false;
+        assert_eq!(fill(&mut playback, 48000, 1, 2), vec![1.0, 1.0]);
+    }
+
+    #[test]
+    fn total_duration_defaults_to_none() {
+        let source = TestSource::new(vec![], 48000, 1);
+        assert_eq!(source.total_duration(), None);
+    }
 
     #[test]
     fn gain_to_volume_zero() {
@@ -411,7 +829,6 @@ mod tests {
         }
     }
 
-    // Вход вне 0..1 зажимается, а не выдаёт ерунду.
     #[test]
     fn volume_to_gain_clamps_out_of_range() {
         let one = volume_to_gain(1.0);
@@ -422,8 +839,6 @@ mod tests {
         assert_eq!(volume_to_gain(f32::INFINITY), one);
     }
 
-    // Крайние цели должны быть достижимы точно: 0% и 100% громкости UI
-    // обязаны давать 0 и 1 gain, иначе «выключить» звук не получится.
     #[test]
     fn gain_extremes() {
         assert_eq!(volume_to_gain(0.0), 0.0);
@@ -464,7 +879,6 @@ mod tests {
         remember_error(&mut errors, "перемотка".into());
         assert_eq!(errors, ["открытие файла", "перемотка"]);
 
-        // Ошибка декодирования не стирает предыдущие причины.
         let sink = DecodeErrorSink::default();
         sink.report("декодирование");
         merge_decode_error(&mut errors, &sink);

@@ -4,7 +4,6 @@ version = "0.3.1"
 edition = "2024"
 
 [dependencies]
-tokio.workspace = true
 anyhow.workspace = true
 crossterm.workspace = true
 rap-engine.workspace = true
