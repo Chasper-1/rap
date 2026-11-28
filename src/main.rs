@@ -1,10 +1,20 @@
 use rap_engine::AudioEngine;
+use rap_i18n::Strings;
 use std::env;
 use std::time::Duration;
 
-// Аргументы командной строки объединяются в путь: rap <путь/к/файлу>.
 fn path_from_args(args: &[String]) -> String {
-    args.join(" ")
+    args.first().cloned().unwrap_or_default()
+}
+
+fn strings() -> Strings {
+    let lang = env::var("LANG").unwrap_or_default();
+    let code = lang.split(['_', '.']).next().unwrap_or("ru");
+    if code.eq_ignore_ascii_case("en") {
+        Strings::load("en")
+    } else {
+        Strings::load("ru")
+    }
 }
 
 // Слот ошибки движка живёт до следующей успешной команды: запоминаем
@@ -23,10 +33,13 @@ fn joined_errors(seen: &[String]) -> Option<String> {
 
 // Причина из статуса важнее общего сообщения: без неё пользователь не
 // узнает, почему именно файл не загрузился.
-fn load_error(path: &str, seen: &[String]) -> std::io::Error {
+fn load_error(strings: &Strings, path: &str, seen: &[String]) -> std::io::Error {
     match joined_errors(seen) {
-        Some(e) => std::io::Error::other(format!("Failed to load track: {path}: {e}")),
-        None => std::io::Error::other(format!("Failed to load track: {path}")),
+        Some(e) if e.contains(path) => {
+            std::io::Error::other(strings.error_load_track_with(&e))
+        }
+        Some(e) => std::io::Error::other(strings.error_load_track_with(&format!("{path}: {e}"))),
+        None => std::io::Error::other(strings.error_load_track_with(path)),
     }
 }
 
@@ -41,20 +54,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Путь к аудиофайлу передаётся аргументом: rap <путь/к/файлу>
     let args: Vec<String> = env::args().skip(1).collect();
     let path = path_from_args(&args);
+    let strings = strings();
 
     if path.is_empty() {
-        return Err(std::io::Error::other("Usage: rap <path-to-audio-file>").into());
+        return Err(std::io::Error::other(strings.error_usage.clone()).into());
     }
 
     if !std::path::Path::new(&path).exists() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            format!("File not found: {path}"),
+            strings.error_track_not_found_with(&path),
         )
         .into());
     }
 
-    let mut engine = AudioEngine::new()?;
+    let mut engine = AudioEngine::new(strings.clone())?;
 
     engine.play(&path)?;
 
@@ -76,7 +90,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if !loaded {
         remember_shutdown_error(&mut seen_errors, engine.shutdown());
-        return Err(load_error(&path, &seen_errors).into());
+        return Err(load_error(&strings, &path, &seen_errors).into());
     }
 
     // Ждём конца воспроизведения, не теряя ошибок декодирования.
@@ -90,7 +104,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     remember_shutdown_error(&mut seen_errors, engine.shutdown());
     match joined_errors(&seen_errors) {
-        Some(e) => Err(std::io::Error::other(format!("Ошибки воспроизведения {path}: {e}")).into()),
+        Some(e) => Err(std::io::Error::other(
+            strings.error_track_playback_with(&path, &e),
+        )
+        .into()),
         None => Ok(()),
     }
 }
@@ -105,9 +122,9 @@ mod tests {
     }
 
     #[test]
-    fn args_with_spaces_are_joined() {
-        let args = vec!["/tmp/my music".to_string(), "трек.mp3".to_string()];
-        assert_eq!(path_from_args(&args), "/tmp/my music трек.mp3");
+    fn extra_args_do_not_change_path() {
+        let args = vec!["/tmp/my music/трек.mp3".to_string(), "лишний".to_string()];
+        assert_eq!(path_from_args(&args), "/tmp/my music/трек.mp3");
     }
 
     #[test]
@@ -138,10 +155,7 @@ mod tests {
     #[test]
     fn path_from_args_single_and_empty_parts() {
         assert_eq!(path_from_args(&["файл.mp3".to_string()]), "файл.mp3");
-        assert_eq!(
-            path_from_args(&["".to_string(), "a.mp3".to_string()]),
-            " a.mp3"
-        );
+        assert_eq!(path_from_args(&["".to_string(), "a.mp3".to_string()]), "");
     }
 
     #[test]
@@ -160,11 +174,16 @@ mod tests {
 
     #[test]
     fn load_error_includes_engine_reason() {
-        let e = load_error("/music/song.mp3", &["не удалось открыть файл".into()]);
+        let strings = Strings::default();
+        let e = load_error(
+            &strings,
+            "/music/song.mp3",
+            &["не удалось открыть файл".into()],
+        );
         assert!(e.to_string().contains("/music/song.mp3"));
         assert!(e.to_string().contains("не удалось открыть файл"));
 
-        let e = load_error("/music/song.mp3", &[]);
+        let e = load_error(&strings, "/music/song.mp3", &[]);
         assert!(e.to_string().contains("/music/song.mp3"));
     }
 }
