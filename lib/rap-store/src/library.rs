@@ -36,9 +36,11 @@ pub fn index_dir(conn: &Connection, root: &Path) -> anyhow::Result<usize> {
 }
 
 // Метаданные одного файла → строка БД. Даже если формат не распознан,
-// файл остаётся в библиотеке (с пустыми полями).
+// файл остаётся в библиотеке (с пустыми полями): битый трек не должен
+// срывать индексацию остальной папки. Причина ошибки теряется здесь
+// намеренно — в БД нет поля для неё, а обход должен быть устойчивым.
 fn index_file(conn: &Connection, path: &Path) -> anyhow::Result<()> {
-    let meta = probe_metadata(path);
+    let meta = probe_metadata(path).unwrap_or_default();
     let mtime = std::fs::metadata(path)
         .ok()
         .and_then(|m| m.modified().ok())
@@ -47,17 +49,14 @@ fn index_file(conn: &Connection, path: &Path) -> anyhow::Result<()> {
 
     let track = TrackRow {
         path: path.to_string_lossy().into_owned(),
-        duration: meta
-            .as_ref()
-            .and_then(|m| m.duration)
-            .map(|d| d.as_secs_f64()),
-        codec: meta.as_ref().and_then(|m| m.codec.clone()),
-        sample_rate: meta.as_ref().and_then(|m| m.sample_rate),
-        channels: meta.as_ref().and_then(|m| m.channels),
-        bitrate: meta.as_ref().and_then(|m| m.bitrate),
-        artist: meta.as_ref().and_then(|m| m.artist.clone()),
-        album: meta.as_ref().and_then(|m| m.album.clone()),
-        title: meta.as_ref().and_then(|m| m.title.clone()),
+        duration: meta.duration.map(|d| d.as_secs_f64()),
+        codec: meta.codec,
+        sample_rate: meta.sample_rate,
+        channels: meta.channels,
+        bitrate: meta.bitrate,
+        artist: meta.artist,
+        album: meta.album,
+        title: meta.title,
         mtime,
     };
     core::upsert_track(conn, &track).with_context(|| format!("не удалось записать {}", track.path))
@@ -136,5 +135,27 @@ mod tests {
     fn missing_dir_is_error() {
         let dir = test_dir("missing").join("нет");
         assert!(index_dir(&test_conn("missing"), &dir).is_err());
+    }
+
+    // Неразобранный файл не теряется: остаётся в библиотеке с пустыми
+    // полями метаданных, но с реальным временем изменения.
+    #[test]
+    fn indexes_unreadable_audio_with_empty_metadata() {
+        let dir = test_dir("garbage");
+        let file = dir.join("broken.mp3");
+        std::fs::write(&file, b"not an mp3").unwrap();
+
+        let conn = test_conn("garbage");
+        assert_eq!(index_dir(&conn, &dir).unwrap(), 1);
+        let tracks = core::list_tracks(&conn).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].path, file.to_string_lossy());
+        assert_eq!(tracks[0].codec, None);
+        assert_eq!(tracks[0].duration, None);
+        assert_eq!(tracks[0].sample_rate, None);
+        assert_eq!(tracks[0].artist, None);
+        assert!(tracks[0].mtime.is_some());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
