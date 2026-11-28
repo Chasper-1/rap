@@ -1,7 +1,10 @@
+use anyhow::{anyhow, bail};
 use rodio::Source;
 use std::fs::File;
 use std::num::NonZero;
 use std::time::Duration;
+
+use crate::audio_engine::DecodeErrorSink;
 use symphonia::core::audio::GenericAudioBufferRef;
 use symphonia::core::codecs::CodecParameters;
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions, CODEC_ID_NULL_AUDIO};
@@ -18,34 +21,31 @@ pub struct SymphoniaSource {
     sample_rate: u32,
     channels: u16,
     track_id: u32,
+    errors: DecodeErrorSink,
 }
 
 impl SymphoniaSource {
-    pub fn new(file: File) -> Option<Self> {
+    pub fn new(file: File, errors: DecodeErrorSink) -> anyhow::Result<Self> {
         let mss = MediaSourceStream::new(Box::new(file), Default::default());
         let hint = Hint::new();
 
-        let reader = match symphonia::default::get_probe().probe(
-            &hint,
-            mss,
-            FormatOptions::default(),
-            Default::default(),
-        ) {
-            Ok(r) => r,
-            Err(_) => {
-                return None;
-            }
-        };
+        let reader = symphonia::default::get_probe()
+            .probe(&hint, mss, FormatOptions::default(), Default::default())
+            .map_err(|e| anyhow!("не удалось определить формат аудио: {e}"))?;
 
-        let track = reader.tracks().iter().find(|t| match &t.codec_params {
-            Some(CodecParameters::Audio(p)) => p.codec != CODEC_ID_NULL_AUDIO,
-            _ => false,
-        })?;
+        let track = reader
+            .tracks()
+            .iter()
+            .find(|t| match &t.codec_params {
+                Some(CodecParameters::Audio(p)) => p.codec != CODEC_ID_NULL_AUDIO,
+                _ => false,
+            })
+            .ok_or_else(|| anyhow!("в файле нет аудиодорожки"))?;
 
         let track_id = track.id;
         let params = match &track.codec_params {
             Some(CodecParameters::Audio(p)) => p.clone(),
-            _ => return None,
+            _ => bail!("у аудиодорожки нет параметров кодека"),
         };
         let sample_rate = params.sample_rate.unwrap_or(44100);
         let channels = params
@@ -54,16 +54,11 @@ impl SymphoniaSource {
             .map(|c| c.count() as u16)
             .unwrap_or(2);
 
-        let decoder = match symphonia::default::get_codecs()
+        let decoder = symphonia::default::get_codecs()
             .make_audio_decoder(&params, &AudioDecoderOptions::default())
-        {
-            Ok(d) => d,
-            Err(_) => {
-                return None;
-            }
-        };
+            .map_err(|e| anyhow!("нет декодера для аудиодорожки: {e}"))?;
 
-        Some(Self {
+        Ok(Self {
             reader,
             decoder,
             sample_buffer: Vec::with_capacity(9600), // Сразу выделим немного, чтоб не прыгало
@@ -71,6 +66,7 @@ impl SymphoniaSource {
             sample_rate,
             channels,
             track_id,
+            errors,
         })
     }
 
@@ -81,12 +77,18 @@ impl SymphoniaSource {
     }
 
     // Декодирует следующий пакет выбранного трека в буфер.
-    // Возвращает `false`, когда пакетов больше нет (конец потока или ошибка).
+    // Возвращает `false` на конце потока; ошибки чтения/декодирования
+    // запоминаются в error sink и уходят в статус движка.
     fn refill(&mut self) -> bool {
         loop {
             let packet = match self.reader.next_packet() {
                 Ok(Some(p)) => p,
-                _ => return false,
+                Ok(None) => return false,
+                Err(e) => {
+                    self.errors
+                        .report(format!("ошибка чтения аудиопотока: {e}"));
+                    return false;
+                }
             };
 
             if packet.track_id != self.track_id {
@@ -101,8 +103,9 @@ impl SymphoniaSource {
                         return true;
                     }
                 }
-                Err(_) => {
-                    continue;
+                Err(e) => {
+                    self.errors
+                        .report(format!("не удалось декодировать аудиопакет: {e}"));
                 }
             }
         }
@@ -148,6 +151,8 @@ impl Source for SymphoniaSource {
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
         let Some(time) = Time::try_from_secs_f64(pos.as_secs_f64()) else {
+            self.errors
+                .report("не удалось перемотать: позиция вне диапазона");
             return Err(rodio::source::SeekError::NotSupported {
                 underlying_source: "SymphoniaSource",
             });
@@ -156,21 +161,26 @@ impl Source for SymphoniaSource {
             time,
             track_id: Some(self.track_id),
         };
-        if self.reader.seek(SeekMode::Accurate, seek_to).is_ok() {
-            // Обязательно сбрасываем внутреннее состояние декодера
-            // (перекрытия кадров, предикторы и т.п.), иначе после перемотки
-            // остатки старой позиции дают посторонние звуки.
-            self.decoder.reset();
-            self.sample_buffer.clear();
-            self.buffer_pos = 0;
-            // Сразу заполняем буфер следующим пакетом, чтобы current_span_len()
-            // не вернул 0 (rodio принял бы это за конец потока).
-            self.refill();
-            Ok(())
-        } else {
-            Err(rodio::source::SeekError::NotSupported {
-                underlying_source: "SymphoniaSource",
-            })
+        match self.reader.seek(SeekMode::Accurate, seek_to) {
+            Ok(_) => {
+                // Обязательно сбрасываем внутреннее состояние декодера
+                // (перекрытия кадров, предикторы и т.п.), иначе после перемотки
+                // остатки старой позиции дают посторонние звуки.
+                self.decoder.reset();
+                self.sample_buffer.clear();
+                self.buffer_pos = 0;
+                // Сразу заполняем буфер следующим пакетом, чтобы current_span_len()
+                // не вернул 0 (rodio принял бы это за конец потока).
+                self.refill();
+                Ok(())
+            }
+            Err(e) => {
+                self.errors
+                    .report(format!("не удалось перемотать аудиопоток: {e}"));
+                Err(rodio::source::SeekError::NotSupported {
+                    underlying_source: "SymphoniaSource",
+                })
+            }
         }
     }
 }

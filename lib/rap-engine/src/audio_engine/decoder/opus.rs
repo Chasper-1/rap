@@ -1,9 +1,12 @@
+use anyhow::{anyhow, bail};
 use ogg::PacketReader;
 use rodio::Source;
 use rusty_opus::OpusDecoder;
 use std::io::{Read, Seek};
 use std::num::NonZero;
 use std::time::Duration;
+
+use crate::audio_engine::DecodeErrorSink;
 
 // Максимальный кадр Opus при 48 кГц: 120 мс * 48000 = 5760 сэмплов на канал.
 const MAX_FRAME_SAMPLES: usize = 5760;
@@ -68,26 +71,35 @@ pub struct OpusSource<R: Read + Seek> {
     skip_remaining: usize,
     sample_rate: u32,
     channels: u16,
+    // Куда писать ошибки декодирования: rodio больше не даёт доступа
+    // к источнику после player.append().
+    errors: DecodeErrorSink,
 }
 
 impl<R: Read + Seek> OpusSource<R> {
-    pub fn new(reader: R, channels: u16) -> Option<Self> {
+    pub fn new(reader: R, channels: u16, errors: DecodeErrorSink) -> anyhow::Result<Self> {
         let ch = usize::from(channels).clamp(1, 2);
         // rusty-opus — чистый Rust: SIMD-ядра (SSE2/AVX/AVX2/FMA, NEON на ARM)
         // подключаются runtime-детекцией при декодировании, без флагов сборки.
-        let decoder = OpusDecoder::new(48000, ch).ok()?;
+        let decoder = OpusDecoder::new(48000, ch)
+            .map_err(|e| anyhow!("не удалось создать Opus-декодер: {e}"))?;
         let mut packet_reader = PacketReader::new(reader);
 
         // Pre-skip из первого пакета OpusHead (байты 10..12, little-endian):
         // столько сэмплов кодек «прогревает» тишиной — их нужно пропустить.
-        let skip_remaining = match packet_reader.read_packet() {
-            Ok(Some(p)) if p.data.starts_with(b"OpusHead") && p.data.len() >= 12 => {
-                u16::from_le_bytes([p.data[10], p.data[11]]) as usize * ch
-            }
-            _ => 0,
-        };
+        let packet = packet_reader
+            .read_packet()
+            .map_err(|e| anyhow!("не удалось прочитать Ogg-пакет: {e}"))?
+            .ok_or_else(|| anyhow!("в Opus-потоке нет заголовка OpusHead"))?;
+        if !packet.data.starts_with(b"OpusHead") {
+            bail!("первый пакет Ogg — не OpusHead");
+        }
+        if packet.data.len() < 12 {
+            bail!("OpusHead короче 12 байт");
+        }
+        let skip_remaining = u16::from_le_bytes([packet.data[10], packet.data[11]]) as usize * ch;
 
-        Some(Self {
+        Ok(Self {
             packet_reader,
             decoder,
             sample_buffer: vec![0.0; MAX_FRAME_SAMPLES * ch],
@@ -96,6 +108,7 @@ impl<R: Read + Seek> OpusSource<R> {
             skip_remaining,
             sample_rate: 48000,
             channels: ch as u16,
+            errors,
         })
     }
 
@@ -112,16 +125,29 @@ impl<R: Read + Seek> OpusSource<R> {
                     // TOC пакета: декодер возвращает переданный frame_size, а в
                     // буфер пишет только фактический (count * n * каналов).
                     let fs = packet_frame_size(&packet.data, 48000).min(MAX_FRAME_SAMPLES);
-                    if let Ok(decoded) =
-                        self.decoder
-                            .decode(&packet.data, fs, &mut self.sample_buffer)
+                    match self
+                        .decoder
+                        .decode(&packet.data, fs, &mut self.sample_buffer)
                     {
-                        self.decoded_len = decoded * self.channels as usize;
-                        self.buffer_pos = 0;
-                        return true;
+                        Ok(decoded) => {
+                            self.decoded_len = decoded * self.channels as usize;
+                            self.buffer_pos = 0;
+                            return true;
+                        }
+                        Err(e) => {
+                            // Битый пакет пропускаем, но причину сохраняем:
+                            // движок покажет её в статусе.
+                            self.errors
+                                .report(format!("не удалось декодировать Opus-пакет: {e}"));
+                        }
                     }
                 }
-                _ => return false,
+                Ok(None) => return false,
+                Err(e) => {
+                    self.errors
+                        .report(format!("ошибка чтения Opus-потока: {e}"));
+                    return false;
+                }
             }
         }
     }
@@ -176,7 +202,9 @@ impl<R: Read + Seek + Send> Source for OpusSource<R> {
     }
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
         let granule = (pos.as_secs_f64() * 48000.0) as u64;
-        if self.packet_reader.seek_absgp(None, granule).is_err() {
+        if let Err(e) = self.packet_reader.seek_absgp(None, granule) {
+            self.errors
+                .report(format!("не удалось перемотать Opus: {e}"));
             return Err(rodio::source::SeekError::NotSupported {
                 underlying_source: "OpusSource",
             });
@@ -184,7 +212,9 @@ impl<R: Read + Seek + Send> Source for OpusSource<R> {
         // Сбрасываем состояние декодера, иначе остатки старой позиции
         // прорываются посторонними звуками после перемотки (API rusty-opus
         // не имеет reset() — декодер пересоздаётся, это дёшево).
-        self.decoder = OpusDecoder::new(48000, self.channels as usize).map_err(|_| {
+        self.decoder = OpusDecoder::new(48000, self.channels as usize).map_err(|e| {
+            self.errors
+                .report(format!("не удалось сбросить Opus-декодер: {e}"));
             rodio::source::SeekError::NotSupported {
                 underlying_source: "OpusSource",
             }
@@ -263,5 +293,62 @@ mod tests {
         );
         let peak = out.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
         assert!(peak > 0.1, "декодер выдал тишину: peak={peak}");
+    }
+
+    #[test]
+    fn decode_error_is_reported_to_sink() {
+        use ogg::{PacketWriteEndInfo, PacketWriter};
+        use std::io::Cursor;
+
+        // Минимальный Ogg Opus: корректный OpusHead и битый аудиопакет.
+        let mut head = vec![0u8; 19];
+        head[..8].copy_from_slice(b"OpusHead");
+        head[8] = 1; // version
+        head[9] = 1; // mono
+        head[10..12].copy_from_slice(&0u16.to_le_bytes()); // pre-skip
+        head[12..16].copy_from_slice(&48000u32.to_le_bytes());
+
+        // Код 3, пакет слишком короткий: декодер гарантированно вернёт ошибку.
+        let bogus = vec![0xFFu8];
+
+        let mut bytes = Vec::new();
+        {
+            let mut writer = PacketWriter::new(&mut bytes);
+            writer
+                .write_packet(head, 42, PacketWriteEndInfo::NormalPacket, 0)
+                .unwrap();
+            writer
+                .write_packet(bogus, 42, PacketWriteEndInfo::EndStream, 1)
+                .unwrap();
+        }
+
+        let errors = DecodeErrorSink::default();
+        let mut source =
+            OpusSource::new(Cursor::new(bytes), 1, errors.clone()).expect("OpusHead читается");
+        let _ = source.next();
+        assert!(
+            errors
+                .take()
+                .is_some_and(|e| e.contains("не удалось декодировать Opus-пакет")),
+            "причина битого пакета должна уйти в sink"
+        );
+    }
+
+    #[test]
+    fn missing_opus_head_is_error() {
+        use ogg::{PacketWriteEndInfo, PacketWriter};
+        use std::io::Cursor;
+
+        let mut bytes = Vec::new();
+        {
+            let mut writer = PacketWriter::new(&mut bytes);
+            writer
+                .write_packet(vec![0xF8u8; 16], 42, PacketWriteEndInfo::EndStream, 0)
+                .unwrap();
+        }
+        let error = OpusSource::new(Cursor::new(bytes), 1, DecodeErrorSink::default())
+            .err()
+            .expect("первый пакет не OpusHead");
+        assert!(format!("{error:#}").contains("не OpusHead"), "{error:#}");
     }
 }
