@@ -13,6 +13,8 @@ error_raw_mode = "Failed to switch the terminal to raw mode"
 error_alt_screen_enter = "Failed to enter the alternate screen: {err}"
 error_alt_screen_leave = "Failed to leave the alternate screen: {err}"
 render_error = "Render error: {err}"
+error_config = "Config error: {err}"
+error_line = "Error: {err}"
 
 # --- Interface ---
 header = "Folder: {path}"

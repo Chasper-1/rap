@@ -24,6 +24,8 @@ pub struct Strings {
     pub error_alt_screen_enter: String,
     pub error_alt_screen_leave: String,
     pub render_error: String,
+    pub error_config: String,
+    pub error_line: String,
 
     // --- Интерфейс ---
     pub header: String,
@@ -42,6 +44,8 @@ impl Default for Strings {
             error_alt_screen_enter: "Не удалось включить альтернативный экран: {err}".into(),
             error_alt_screen_leave: "Не удалось выключить альтернативный экран: {err}".into(),
             render_error: "Ошибка отрисовки: {err}".into(),
+            error_config: "Ошибка конфига: {err}".into(),
+            error_line: "Ошибка: {err}".into(),
             header: "Папка: {path}".into(),
             empty_dir: "Пусто".into(),
             now_playing: "Сейчас играет: ".into(),
@@ -102,6 +106,8 @@ impl Strings {
             "error_alt_screen_enter" => self.error_alt_screen_enter = value.into(),
             "error_alt_screen_leave" => self.error_alt_screen_leave = value.into(),
             "render_error" => self.render_error = value.into(),
+            "error_config" => self.error_config = value.into(),
+            "error_line" => self.error_line = value.into(),
             "header" => self.header = value.into(),
             "empty_dir" => self.empty_dir = value.into(),
             "now_playing" => self.now_playing = value.into(),
@@ -121,6 +127,14 @@ impl Strings {
 
     pub fn error_alt_screen_leave_with(&self, err: &str) -> String {
         self.error_alt_screen_leave.replace("{err}", err)
+    }
+
+    pub fn error_config_with(&self, err: &str) -> String {
+        self.error_config.replace("{err}", err)
+    }
+
+    pub fn error_line_with(&self, err: &str) -> String {
+        self.error_line.replace("{err}", err)
     }
 
     pub fn header_with(&self, path: &str) -> String {
@@ -185,6 +199,8 @@ mod tests {
         assert!(s.error_bad_path.contains("{path}"));
         assert!(s.error_alt_screen_enter.contains("{err}"));
         assert!(s.error_alt_screen_leave.contains("{err}"));
+        assert!(s.error_config.contains("{err}"));
+        assert!(s.error_line.contains("{err}"));
         assert!(s.volume.contains("{vol}"));
         assert!(!s.empty_dir.is_empty());
         assert!(!s.now_playing.is_empty());
@@ -311,6 +327,8 @@ mod tests {
         assert!(s.error_bad_path_with("/x").contains("/x"));
         assert!(s.error_alt_screen_enter_with("boom").contains("boom"));
         assert!(s.error_alt_screen_leave_with("boom").contains("boom"));
+        assert!(s.error_config_with("boom").contains("boom"));
+        assert!(s.error_line_with("boom").contains("boom"));
         assert_eq!(
             s.header_with("/tmp/music"),
             s.header.replace("{path}", "/tmp/music")

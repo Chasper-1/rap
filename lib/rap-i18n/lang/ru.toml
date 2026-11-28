@@ -13,6 +13,8 @@ error_raw_mode = "Не удалось переключить терминал в
 error_alt_screen_enter = "Не удалось включить альтернативный экран: {err}"
 error_alt_screen_leave = "Не удалось выключить альтернативный экран: {err}"
 render_error = "Ошибка отрисовки: {err}"
+error_config = "Ошибка конфига: {err}"
+error_line = "Ошибка: {err}"
 
 # --- Интерфейс ---
 header = "Папка: {path}"
