@@ -4,6 +4,10 @@ version = "0.1.2"
 edition = "2024"
 
 [dependencies]
-
 tokio.workspace = true
 rusqlite.workspace = true
+anyhow.workspace = true
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+rap-core = { path = "../rap-core" }
+rap-engine = { path = "../rap-engine" }
