@@ -1,4 +1,5 @@
 use super::commands::AudioCmd;
+use super::error_sink::DecodeErrorSink;
 use super::source_factory;
 use super::status::EngineStatus;
 
@@ -31,11 +32,28 @@ async fn fade_to(player: &Player, target: f32) {
     player.set_volume(target);
 }
 
-// Публикует статус с текущей (или последней) ошибкой.
+// Цель относительной перемотки: от текущей позиции с насыщением по нулю.
+fn seek_target(current: Duration, offset: i64) -> Duration {
+    if offset >= 0 {
+        current.saturating_add(Duration::from_secs(offset as u64))
+    } else {
+        current.saturating_sub(Duration::from_secs(offset.unsigned_abs()))
+    }
+}
+
+// Запоминаем каждую причину один раз: успешная команда громкости/паузы
+// не должна стирать ошибку декодирования, а повторный опрос — дублировать её.
+fn remember_error(errors: &mut Vec<String>, message: String) {
+    if !errors.contains(&message) {
+        errors.push(message);
+    }
+}
+
+// Публикует статус со всеми накопленными причинами.
 fn publish_status(
     status_tx: &watch::Sender<EngineStatus>,
     player: &Player,
-    error: Option<String>,
+    errors: &[String],
 ) -> anyhow::Result<()> {
     status_tx
         .send(EngineStatus {
@@ -43,9 +61,17 @@ fn publish_status(
             is_paused: player.is_paused(),
             volume: player.volume(),
             is_empty: player.empty(),
-            error,
+            error: (!errors.is_empty()).then(|| errors.join("; ")),
         })
         .map_err(|_| anyhow!("получатель статуса закрыт"))
+}
+
+// Забираем ошибку декодирования и добавляем к уже накопленным, а не
+// перезаписываем предыдущую (иначе теряется причина seeks/открытия файла).
+fn merge_decode_error(errors: &mut Vec<String>, sink: &DecodeErrorSink) {
+    if let Some(message) = sink.take() {
+        remember_error(errors, message);
+    }
 }
 
 // Цикл обработки команд движка. Нефатальные ошибки (файл, seek) пишутся
@@ -60,7 +86,9 @@ async fn engine_loop(
     // Громкость, которую выставил пользователь: после фейдов
     // плеер возвращается именно к ней.
     let mut target_gain: f32 = 1.0;
-    let mut error: Option<String> = None;
+    let mut errors: Vec<String> = Vec::new();
+    // Каждый новый трек получает чистый слот ошибок декодирования.
+    let mut decode_errors = DecodeErrorSink::default();
 
     // Таймер статуса живёт вне select: в отличие от sleep(), который
     // пересоздаётся на каждой команде, interval срабатывает строго
@@ -73,7 +101,14 @@ async fn engine_loop(
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
                     AudioCmd::Play { path, channels } => {
-                        match source_factory::open_source(&path, channels).await {
+                        decode_errors = DecodeErrorSink::default();
+                        match source_factory::open_source_with_errors(
+                            &path,
+                            channels,
+                            decode_errors.clone(),
+                        )
+                        .await
+                        {
                             Ok(src) => {
                                 // Сначала плавно гасим старый трек, чтобы не было щелчка
                                 fade_to(&player, 0.0).await;
@@ -82,13 +117,21 @@ async fn engine_loop(
                                 player.play();
                                 // И плавно поднимаем громкость нового трека
                                 fade_to(&player, target_gain).await;
-                                error = None;
+                                // Новый трек начинается с чистого слота.
+                                errors.clear();
                             }
-                            Err(e) => error = Some(format!("{e:#}")),
+                            Err(e) => remember_error(&mut errors, format!("{e:#}")),
                         }
                     }
                     AudioCmd::PlayPaused { path, channels, seek_secs } => {
-                        match source_factory::open_source(&path, channels).await {
+                        decode_errors = DecodeErrorSink::default();
+                        match source_factory::open_source_with_errors(
+                            &path,
+                            channels,
+                            decode_errors.clone(),
+                        )
+                        .await
+                        {
                             Ok(src) => {
                                 fade_to(&player, 0.0).await;
                                 // Пауза ставится ДО добавления источника: трек
@@ -96,66 +139,58 @@ async fn engine_loop(
                                 player.pause();
                                 player.stop();
                                 player.append(src);
+                                // Это новый трек: старые причины к нему не относятся.
+                                errors.clear();
                                 if seek_secs > 0
                                     && let Err(e) = player
                                         .try_seek(Duration::from_secs(seek_secs))
                                         .context("не удалось перемотать на старте")
                                 {
-                                    error = Some(format!("{e:#}"));
-                                } else {
-                                    error = None;
+                                    remember_error(&mut errors, format!("{e:#}"));
                                 }
                             }
-                            Err(e) => error = Some(format!("{e:#}")),
+                            Err(e) => remember_error(&mut errors, format!("{e:#}")),
                         }
                     }
                     AudioCmd::Stop => {
                         fade_to(&player, 0.0).await;
                         player.stop();
-                        error = None;
+                        decode_errors = DecodeErrorSink::default();
+                        errors.clear();
                     }
+                    // Успешные Pause/Resume/Volume не «исправляют» уже
+                    // показанную ошибку декодирования — оставляем её.
                     AudioCmd::Pause => {
                         fade_to(&player, 0.0).await;
                         player.pause();
-                        error = None;
                     }
                     AudioCmd::Resume => {
                         player.play();
                         fade_to(&player, target_gain).await;
-                        error = None;
                     }
                     AudioCmd::Volume(v) => {
                         target_gain = v;
                         player.set_volume(v);
-                        error = None;
                     }
                     AudioCmd::Seek(d) => {
                         // Плохая перемотка не убивает цикл: ошибка уходит в статус.
-                        error = match player.try_seek(d).context("не удалось перемотать") {
-                            Ok(()) => None,
-                            Err(e) => Some(format!("{e:#}")),
-                        };
+                        if let Err(e) = player.try_seek(d).context("не удалось перемотать") {
+                            remember_error(&mut errors, format!("{e:#}"));
+                        }
                     }
                     AudioCmd::SeekRelative(offset) => {
                         // Считаем от реальной позиции плеера в его же потоке:
                         // при зажатой клавише повторные сдвиги не «застревают»
                         // на устаревшей позиции из статуса.
-                        let current = player.get_pos();
-                        let target = if offset >= 0 {
-                            current
-                                .saturating_add(Duration::from_secs(offset as u64))
-                        } else {
-                            current
-                                .saturating_sub(Duration::from_secs(offset.unsigned_abs()))
-                        };
-                        error = match player.try_seek(target).context("не удалось перемотать") {
-                            Ok(()) => None,
-                            Err(e) => Some(format!("{e:#}")),
-                        };
+                        let target = seek_target(player.get_pos(), offset);
+                        if let Err(e) = player.try_seek(target).context("не удалось перемотать") {
+                            remember_error(&mut errors, format!("{e:#}"));
+                        }
                     }
                 }
                 // Сразу публикуем новый статус, не дожидаясь тика.
-                publish_status(&status_tx, &player, error.clone())?;
+                merge_decode_error(&mut errors, &decode_errors);
+                publish_status(&status_tx, &player, &errors)?;
             }
             // Сигнал завершения
             Ok(()) = shutdown_rx.changed() => {
@@ -167,7 +202,8 @@ async fn engine_loop(
             // Периодическое обновление статуса (50 мс — полоска
             // прогресса движется плавно, в т.ч. при зажатой перемотке)
             _ = status_timer.tick() => {
-                publish_status(&status_tx, &player, error.clone())?;
+                merge_decode_error(&mut errors, &decode_errors);
+                publish_status(&status_tx, &player, &errors)?;
             }
         }
     }
@@ -394,5 +430,55 @@ mod tests {
         assert!((volume_to_gain(1.0) - 1.0).abs() < 1e-6);
         assert_eq!(gain_to_volume(volume_to_gain(0.0)), 0.0);
         assert!((gain_to_volume(volume_to_gain(1.0)) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn seek_target_forward_and_backward() {
+        let pos = Duration::from_secs(30);
+        assert_eq!(seek_target(pos, 5), Duration::from_secs(35));
+        assert_eq!(seek_target(pos, -5), Duration::from_secs(25));
+        assert_eq!(seek_target(pos, 0), pos);
+    }
+
+    #[test]
+    fn seek_target_clamps_at_zero() {
+        let pos = Duration::from_secs(3);
+        assert_eq!(seek_target(pos, -5), Duration::ZERO);
+        assert_eq!(seek_target(Duration::ZERO, -10), Duration::ZERO);
+        assert_eq!(seek_target(pos, i64::MIN), Duration::ZERO);
+    }
+
+    #[test]
+    fn seek_target_saturates_at_duration_max() {
+        let pos = Duration::MAX;
+        assert_eq!(seek_target(pos, 1), Duration::MAX);
+        assert_eq!(seek_target(pos, i64::MAX), Duration::MAX);
+        assert_eq!(seek_target(pos, -1), Duration::MAX - Duration::from_secs(1));
+    }
+
+    #[test]
+    fn errors_are_accumulated_without_duplicates() {
+        let mut errors = Vec::new();
+        remember_error(&mut errors, "открытие файла".into());
+        remember_error(&mut errors, "открытие файла".into());
+        remember_error(&mut errors, "перемотка".into());
+        assert_eq!(errors, ["открытие файла", "перемотка"]);
+
+        // Ошибка декодирования не стирает предыдущие причины.
+        let sink = DecodeErrorSink::default();
+        sink.report("декодирование");
+        merge_decode_error(&mut errors, &sink);
+        assert_eq!(errors, ["открытие файла", "перемотка", "декодирование"]);
+        assert_eq!(sink.take(), None);
+    }
+
+    #[test]
+    fn status_default_is_empty_and_silent() {
+        let status = EngineStatus::default();
+        assert_eq!(status.position, Duration::ZERO);
+        assert!(!status.is_paused);
+        assert!(!status.is_empty);
+        assert_eq!(status.volume, 0.0);
+        assert_eq!(status.error, None);
     }
 }
