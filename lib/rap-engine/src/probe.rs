@@ -559,6 +559,24 @@ mod tests {
     }
 
     #[test]
+    fn duration_from_frames_zero_sample_rate_is_none() {
+        assert_eq!(duration_from_frames(1, 0), None);
+        assert_eq!(duration_from_frames(u64::MAX, 0), None);
+    }
+
+    #[test]
+    fn duration_from_frames_fractional_seconds() {
+        assert_eq!(
+            duration_from_frames(44100, 48000),
+            Some(Duration::from_micros(918_750))
+        );
+        assert_eq!(
+            duration_from_frames(96000, 48000),
+            Some(Duration::from_secs(2))
+        );
+    }
+
+    #[test]
     fn probe_duration_result_keeps_reason() {
         let dir = std::env::temp_dir().join(format!("rap_probe_err_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
