@@ -1,12 +1,11 @@
 use anyhow::{anyhow, bail};
 use ogg::PacketReader;
-use rodio::Source;
 use rusty_opus::OpusDecoder;
 use std::io::{Read, Seek};
-use std::num::NonZero;
 use std::time::Duration;
 
 use crate::audio_engine::DecodeErrorSink;
+use crate::audio_engine::source::PcmSource;
 
 // Максимальный кадр Opus при 48 кГц: 120 мс * 48000 = 5760 сэмплов на канал.
 const MAX_FRAME_SAMPLES: usize = 5760;
@@ -183,47 +182,36 @@ impl<R: Read + Seek> Iterator for OpusSource<R> {
     }
 }
 
-impl<R: Read + Seek + Send> Source for OpusSource<R> {
-    fn current_span_len(&self) -> Option<usize> {
-        // Остаток текущего декодированного пакета: кратен числу каналов
-        // (пакеты декодируются целыми кадрами) и больше нуля, пока поток жив,
-        // благодаря преддекодированию в next()/try_seek(). По этому числу rodio
-        // пересоздаёт конвертер частоты на границе кадра.
-        Some(self.decoded_len.saturating_sub(self.buffer_pos))
+impl<R: Read + Seek + Send> PcmSource for OpusSource<R> {
+    fn channels(&self) -> u16 {
+        self.channels
     }
-    fn channels(&self) -> NonZero<u16> {
-        NonZero::new(self.channels).unwrap_or(NonZero::new(2).unwrap())
+
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
     }
-    fn sample_rate(&self) -> NonZero<u32> {
-        NonZero::new(self.sample_rate).unwrap_or(NonZero::new(48000).unwrap())
+
+    fn next_sample(&mut self) -> Option<f32> {
+        self.next()
     }
+
     fn total_duration(&self) -> Option<Duration> {
         None
     }
-    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+
+    fn try_seek(&mut self, pos: Duration) -> anyhow::Result<()> {
         let granule = (pos.as_secs_f64() * 48000.0) as u64;
-        if let Err(e) = self.packet_reader.seek_absgp(None, granule) {
-            self.errors
-                .report(format!("не удалось перемотать Opus: {e}"));
-            return Err(rodio::source::SeekError::NotSupported {
-                underlying_source: "OpusSource",
-            });
-        }
+        self.packet_reader
+            .seek_absgp(None, granule)
+            .map_err(|e| anyhow!("не удалось перемотать Opus: {e}"))?;
         // Сбрасываем состояние декодера, иначе остатки старой позиции
         // прорываются посторонними звуками после перемотки (API rusty-opus
         // не имеет reset() — декодер пересоздаётся, это дёшево).
-        self.decoder = OpusDecoder::new(48000, self.channels as usize).map_err(|e| {
-            self.errors
-                .report(format!("не удалось сбросить Opus-декодер: {e}"));
-            rodio::source::SeekError::NotSupported {
-                underlying_source: "OpusSource",
-            }
-        })?;
+        self.decoder = OpusDecoder::new(48000, self.channels as usize)
+            .map_err(|e| anyhow!("не удалось сбросить Opus-декодер: {e}"))?;
         self.decoded_len = 0;
         self.buffer_pos = 0;
         self.skip_remaining = 0;
-        // Сразу заполняем буфер следующим пакетом, чтобы current_span_len()
-        // не вернул 0 (rodio принял бы это за конец потока).
         self.fill();
         Ok(())
     }
@@ -350,5 +338,21 @@ mod tests {
             .err()
             .expect("первый пакет не OpusHead");
         assert!(format!("{error:#}").contains("не OpusHead"), "{error:#}");
+    }
+
+    #[test]
+    fn samples_per_frame_boundaries() {
+        assert_eq!(samples_per_frame_48k(0), 480);
+        assert_eq!(samples_per_frame_48k(3), 2880);
+        assert_eq!(samples_per_frame_48k(12), 480);
+        assert_eq!(samples_per_frame_48k(13), 960);
+        assert_eq!(samples_per_frame_48k(16), 120);
+        assert_eq!(samples_per_frame_48k(19), 960);
+    }
+
+    #[test]
+    fn empty_packet_uses_plc_frame_size() {
+        assert_eq!(packet_frame_size(&[], 48000), 960);
+        assert_eq!(packet_frame_size(&[], 24000), 960);
     }
 }

@@ -1,10 +1,9 @@
 use anyhow::{anyhow, bail};
-use rodio::Source;
 use std::fs::File;
-use std::num::NonZero;
 use std::time::Duration;
 
 use crate::audio_engine::DecodeErrorSink;
+use crate::audio_engine::source::PcmSource;
 use symphonia::core::audio::GenericAudioBufferRef;
 use symphonia::core::codecs::CodecParameters;
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions, CODEC_ID_NULL_AUDIO};
@@ -131,57 +130,42 @@ impl Iterator for SymphoniaSource {
     }
 }
 
-impl Source for SymphoniaSource {
-    fn current_span_len(&self) -> Option<usize> {
-        // Остаток текущего декодированного пакета: кратен числу каналов
-        // (пакеты декодируются целыми кадрами) и больше нуля, пока поток жив,
-        // благодаря преддекодированию в next()/try_seek(). По этому числу rodio
-        // пересоздаёт конвертер частоты на границе кадра.
-        Some(self.sample_buffer.len().saturating_sub(self.buffer_pos))
+impl PcmSource for SymphoniaSource {
+    fn channels(&self) -> u16 {
+        self.channels
     }
-    fn channels(&self) -> NonZero<u16> {
-        NonZero::new(self.channels).unwrap_or(NonZero::new(2).unwrap())
+
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
     }
-    fn sample_rate(&self) -> NonZero<u32> {
-        NonZero::new(self.sample_rate).unwrap_or(NonZero::new(44100).unwrap())
+
+    fn next_sample(&mut self) -> Option<f32> {
+        self.next()
     }
+
     fn total_duration(&self) -> Option<Duration> {
         None
     }
 
-    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+    fn try_seek(&mut self, pos: Duration) -> anyhow::Result<()> {
         let Some(time) = Time::try_from_secs_f64(pos.as_secs_f64()) else {
-            self.errors
-                .report("не удалось перемотать: позиция вне диапазона");
-            return Err(rodio::source::SeekError::NotSupported {
-                underlying_source: "SymphoniaSource",
-            });
+            bail!("не удалось перемотать: позиция вне диапазона");
         };
         let seek_to = SeekTo::Time {
             time,
             track_id: Some(self.track_id),
         };
-        match self.reader.seek(SeekMode::Accurate, seek_to) {
-            Ok(_) => {
-                // Обязательно сбрасываем внутреннее состояние декодера
-                // (перекрытия кадров, предикторы и т.п.), иначе после перемотки
-                // остатки старой позиции дают посторонние звуки.
-                self.decoder.reset();
-                self.sample_buffer.clear();
-                self.buffer_pos = 0;
-                // Сразу заполняем буфер следующим пакетом, чтобы current_span_len()
-                // не вернул 0 (rodio принял бы это за конец потока).
-                self.refill();
-                Ok(())
-            }
-            Err(e) => {
-                self.errors
-                    .report(format!("не удалось перемотать аудиопоток: {e}"));
-                Err(rodio::source::SeekError::NotSupported {
-                    underlying_source: "SymphoniaSource",
-                })
-            }
-        }
+        self.reader
+            .seek(SeekMode::Accurate, seek_to)
+            .map_err(|e| anyhow!("не удалось перемотать аудиопоток: {e}"))?;
+        // Обязательно сбрасываем внутреннее состояние декодера
+        // (перекрытия кадров, предикторы и т.п.), иначе после перемотки
+        // остатки старой позиции дают посторонние звуки.
+        self.decoder.reset();
+        self.sample_buffer.clear();
+        self.buffer_pos = 0;
+        self.refill();
+        Ok(())
     }
 }
 
