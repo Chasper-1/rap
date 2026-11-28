@@ -31,8 +31,26 @@ async fn fade_to(player: &Player, target: f32) {
     player.set_volume(target);
 }
 
-// Цикл обработки команд движка. Любая ошибка (мёртвый интерфейс,
-// сбой декодера) прерывает цикл и всплывает к месту запуска задачи.
+// Публикует статус с текущей (или последней) ошибкой.
+fn publish_status(
+    status_tx: &watch::Sender<EngineStatus>,
+    player: &Player,
+    error: Option<String>,
+) -> anyhow::Result<()> {
+    status_tx
+        .send(EngineStatus {
+            position: player.get_pos(),
+            is_paused: player.is_paused(),
+            volume: player.volume(),
+            is_empty: player.empty(),
+            error,
+        })
+        .map_err(|_| anyhow!("получатель статуса закрыт"))
+}
+
+// Цикл обработки команд движка. Нефатальные ошибки (файл, seek) пишутся
+// в статус и не прерывают цикл. Цикл умирает только если закрыт канал
+// статуса или интерфейс — continuing в таком состоянии невозможно.
 async fn engine_loop(
     mut cmd_rx: tokio_mpsc::Receiver<AudioCmd>,
     status_tx: watch::Sender<EngineStatus>,
@@ -42,6 +60,7 @@ async fn engine_loop(
     // Громкость, которую выставил пользователь: после фейдов
     // плеер возвращается именно к ней.
     let mut target_gain: f32 = 1.0;
+    let mut error: Option<String> = None;
 
     // Таймер статуса живёт вне select: в отличие от sleep(), который
     // пересоздаётся на каждой команде, interval срабатывает строго
@@ -54,58 +73,68 @@ async fn engine_loop(
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
                     AudioCmd::Play { path, channels } => {
-                        if let Some(src) = source_factory::open_source(&path, channels).await {
-                            // Сначала плавно гасим старый трек, чтобы не было щелчка
-                            fade_to(&player, 0.0).await;
-                            player.stop();
-                            player.append(src);
-                            player.play();
-                            // И плавно поднимаем громкость нового трека
-                            fade_to(&player, target_gain).await;
+                        match source_factory::open_source(&path, channels).await {
+                            Ok(src) => {
+                                // Сначала плавно гасим старый трек, чтобы не было щелчка
+                                fade_to(&player, 0.0).await;
+                                player.stop();
+                                player.append(src);
+                                player.play();
+                                // И плавно поднимаем громкость нового трека
+                                fade_to(&player, target_gain).await;
+                                error = None;
+                            }
+                            Err(e) => error = Some(format!("{e:#}")),
                         }
                     }
                     AudioCmd::PlayPaused { path, channels, seek_secs } => {
-                        if let Some(src) = source_factory::open_source(&path, channels).await {
-                            fade_to(&player, 0.0).await;
-                            // Пауза ставится ДО добавления источника: трек
-                            // добавляется уже в паузе и не успевает зазвучать.
-                            player.pause();
-                            player.stop();
-                            player.append(src);
-                            if seek_secs > 0 {
-                                player
-                                    .try_seek(Duration::from_secs(seek_secs))
-                                    .context("не удалось перемотать на старте")?;
+                        match source_factory::open_source(&path, channels).await {
+                            Ok(src) => {
+                                fade_to(&player, 0.0).await;
+                                // Пауза ставится ДО добавления источника: трек
+                                // добавляется уже в паузе и не успевает зазвучать.
+                                player.pause();
+                                player.stop();
+                                player.append(src);
+                                if seek_secs > 0
+                                    && let Err(e) = player
+                                        .try_seek(Duration::from_secs(seek_secs))
+                                        .context("не удалось перемотать на старте")
+                                {
+                                    error = Some(format!("{e:#}"));
+                                } else {
+                                    error = None;
+                                }
                             }
+                            Err(e) => error = Some(format!("{e:#}")),
                         }
                     }
                     AudioCmd::Stop => {
                         fade_to(&player, 0.0).await;
                         player.stop();
+                        error = None;
                     }
                     AudioCmd::Pause => {
                         fade_to(&player, 0.0).await;
                         player.pause();
+                        error = None;
                     }
                     AudioCmd::Resume => {
                         player.play();
                         fade_to(&player, target_gain).await;
+                        error = None;
                     }
                     AudioCmd::Volume(v) => {
                         target_gain = v;
                         player.set_volume(v);
+                        error = None;
                     }
                     AudioCmd::Seek(d) => {
-                        player.try_seek(d).context("не удалось перемотать")?;
-                        // Сразу публикуем новую позицию, не дожидаясь тика статуса
-                        status_tx
-                            .send(EngineStatus {
-                                position: player.get_pos(),
-                                is_paused: player.is_paused(),
-                                volume: player.volume(),
-                                is_empty: player.empty(),
-                            })
-                            .map_err(|_| anyhow!("получатель статуса закрыт"))?;
+                        // Плохая перемотка не убивает цикл: ошибка уходит в статус.
+                        error = match player.try_seek(d).context("не удалось перемотать") {
+                            Ok(()) => None,
+                            Err(e) => Some(format!("{e:#}")),
+                        };
                     }
                     AudioCmd::SeekRelative(offset) => {
                         // Считаем от реальной позиции плеера в его же потоке:
@@ -119,18 +148,14 @@ async fn engine_loop(
                             current
                                 .saturating_sub(Duration::from_secs(offset.unsigned_abs()))
                         };
-                        player.try_seek(target).context("не удалось перемотать")?;
-                        // Сразу публикуем новую позицию, не дожидаясь тика статуса
-                        status_tx
-                            .send(EngineStatus {
-                                position: player.get_pos(),
-                                is_paused: player.is_paused(),
-                                volume: player.volume(),
-                                is_empty: player.empty(),
-                            })
-                            .map_err(|_| anyhow!("получатель статуса закрыт"))?;
+                        error = match player.try_seek(target).context("не удалось перемотать") {
+                            Ok(()) => None,
+                            Err(e) => Some(format!("{e:#}")),
+                        };
                     }
                 }
+                // Сразу публикуем новый статус, не дожидаясь тика.
+                publish_status(&status_tx, &player, error.clone())?;
             }
             // Сигнал завершения
             Ok(()) = shutdown_rx.changed() => {
@@ -142,14 +167,7 @@ async fn engine_loop(
             // Периодическое обновление статуса (50 мс — полоска
             // прогресса движется плавно, в т.ч. при зажатой перемотке)
             _ = status_timer.tick() => {
-                status_tx
-                    .send(EngineStatus {
-                        position: player.get_pos(),
-                        is_paused: player.is_paused(),
-                        volume: player.volume(),
-                        is_empty: player.empty(),
-                    })
-                    .map_err(|_| anyhow!("получатель статуса закрыт"))?;
+                publish_status(&status_tx, &player, error.clone())?;
             }
         }
     }
@@ -190,9 +208,13 @@ impl AudioEngine {
 
         let player = Player::connect_new(stream.mixer());
 
+        let fatal_tx = status_tx.clone();
         let task_handle = tokio::spawn(async move {
             if let Err(e) = engine_loop(cmd_rx, status_tx, shutdown_rx, player).await {
-                eprintln!("движок остановлен с ошибкой: {e}");
+                // Фатальная ошибка тоже должна быть видна интерфейсу.
+                fatal_tx.send_modify(|status| {
+                    status.error = Some(format!("движок остановлен: {e:#}"));
+                });
             }
             // stream удерживается задачей; умирает вместе с ней
             drop(stream);
@@ -263,6 +285,11 @@ impl AudioEngine {
 
     pub fn get_volume(&self) -> f32 {
         gain_to_volume(self.status_rx.borrow().volume)
+    }
+
+    // Нефатальная ошибка последней команды (или фатальная ошибка цикла).
+    pub fn error(&self) -> Option<String> {
+        self.status_rx.borrow().error.clone()
     }
 
     pub async fn set_volume(&self, vol: f32) -> anyhow::Result<()> {
