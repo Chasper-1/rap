@@ -7,8 +7,11 @@
 //!
 //! Файл БД: `$XDG_DATA_HOME/rap/rap.db` (по умолчанию `~/.local/share/rap/rap.db`).
 
+pub mod config;
 pub mod core;
+pub mod library;
 
+use anyhow::{Context, bail};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use tokio::sync::{mpsc, oneshot};
@@ -27,6 +30,11 @@ enum Cmd {
     GetResume(oneshot::Sender<Option<(String, u64)>>),
     SetResume(String, u64),
     ClearResume,
+    IndexDir {
+        path: PathBuf,
+        response: oneshot::Sender<anyhow::Result<usize>>,
+    },
+    ListTracks(oneshot::Sender<anyhow::Result<Vec<core::TrackRow>>>),
 }
 
 // Асинхронный доступ к настройкам.
@@ -128,6 +136,27 @@ impl Store {
         self.send(Cmd::ClearResume);
     }
 
+    // Рекурсивно индексирует папку, возвращая число найденных файлов.
+    pub async fn index_dir(&self, path: &Path) -> anyhow::Result<usize> {
+        let (tx, rx) = oneshot::channel();
+        if !self.send(Cmd::IndexDir {
+            path: path.to_path_buf(),
+            response: tx,
+        }) {
+            bail!("хранилище недоступно");
+        }
+        rx.await.context("воркер хранилища закрылся")?
+    }
+
+    // Все записи библиотеки.
+    pub async fn list_tracks(&self) -> anyhow::Result<Vec<core::TrackRow>> {
+        let (tx, rx) = oneshot::channel();
+        if !self.send(Cmd::ListTracks(tx)) {
+            bail!("хранилище недоступно");
+        }
+        rx.await.context("воркер хранилища закрылся")?
+    }
+
     fn send(&self, cmd: Cmd) -> bool {
         match &self.tx {
             Some(tx) => tx.send(cmd).is_ok(),
@@ -182,6 +211,18 @@ fn worker(mut rx: mpsc::UnboundedReceiver<Cmd>, conn: Connection) -> rusqlite::R
             Cmd::ClearResume => {
                 core::set(&conn, KEY_RESUME_PATH, "")?;
                 core::set(&conn, KEY_RESUME_POS, "")?;
+            }
+            Cmd::IndexDir { path, response } => {
+                let result = library::index_dir(&conn, &path);
+                if response.send(result).is_err() {
+                    break;
+                }
+            }
+            Cmd::ListTracks(response) => {
+                let result = core::list_tracks(&conn).map_err(anyhow::Error::from);
+                if response.send(result).is_err() {
+                    break;
+                }
             }
         }
     }
