@@ -173,4 +173,45 @@ mod tests {
 
         assert_eq!(Layout::Russian.normalize_code(KeyCode::Up), KeyCode::Up);
     }
+
+    // Каждая раскладка — взаимно-однозначное соответствие физическим
+    // клавишам: ошибка в таблице ломает привязки сразу для всех символов.
+    #[test]
+    fn layout_tables_are_consistent() {
+        for table in [RUSSIAN, UKRAINIAN, GERMAN, FRENCH] {
+            for (from, to) in table {
+                assert_eq!(from.chars().count(), to.chars().count());
+                for source in from.chars() {
+                    let mut seen = 0;
+                    for (other, _) in table {
+                        seen += usize::from(other.contains(source));
+                    }
+                    assert_eq!(seen, 1, "символ {source} дублируется в таблице");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unmapped_char_is_left_as_is() {
+        assert_eq!(Layout::Russian.physical_char('€'), None);
+        assert_eq!(
+            Layout::Russian.normalize_code(KeyCode::Char('€')),
+            KeyCode::Char('€')
+        );
+        assert_eq!(Layout::German.physical_char(' '), None);
+    }
+
+    #[test]
+    fn normalize_leaves_mouse_events_untouched() {
+        use crossterm::event::MouseEvent;
+
+        let event = Event::Mouse(MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 3,
+            row: 7,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(Layout::Russian.normalize_event(event.clone()), event);
+    }
 }
