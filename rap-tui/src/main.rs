@@ -15,13 +15,24 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use rap_i18n::Strings;
-use rap_store::Store;
 use rap_store::config;
+use rap_store::{Store, WorkerError};
+
+// Ранний выход до запуска приложения: показываем и основную причину, и
+// ошибку хранилища, если она накопилась до этого момента.
+fn fail(message: &str, strings: &Strings, store_error: &WorkerError) -> ! {
+    eprintln!("{message}");
+    if let Some(e) = store_error.get() {
+        eprintln!("{}", strings.error_line_with(&e));
+    }
+    exit(1)
+}
 
 #[tokio::main]
 async fn main() {
     let (lang_arg, path_arg) = parse_args();
     let store = Store::open();
+    let store_error = store.error_handle();
 
     // Язык: аргумент --lang имеет приоритет, иначе — сохранённый в БД.
     let lang = match lang_arg {
@@ -30,35 +41,42 @@ async fn main() {
     };
     store.set_lang(&lang).await;
 
-    let strings = Strings::load(&lang);
+    let (strings, strings_error) = Strings::load_with_error(&lang);
+    if let Some(e) = strings_error {
+        // Деградация не фатальна, но правки пользователя не пропали молча.
+        eprintln!("{}", strings.error_line_with(&e));
+    }
 
     // Битый конфиг — ошибка, а не тихий возврат к дефолтам.
     let config = match config::load_config() {
         Ok(config) => config,
-        Err(e) => {
-            eprintln!("{}", strings.error_config_with(&format!("{e:#}")));
-            exit(1);
-        }
+        Err(e) => fail(
+            &strings.error_config_with(&format!("{e:#}")),
+            &strings,
+            &store_error,
+        ),
     };
 
     let root =
         path_arg.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
     if !root.exists() {
-        eprintln!(
-            "{}",
-            strings.error_bad_path_with(&root.display().to_string())
+        fail(
+            &strings.error_bad_path_with(&root.display().to_string()),
+            &strings,
+            &store_error,
         );
-        exit(1);
     }
     if !root.is_dir() {
-        eprintln!("{}", strings.error_is_file);
-        exit(1);
+        fail(&strings.error_is_file, &strings, &store_error);
     }
 
-    if enable_raw_mode().is_err() {
-        eprintln!("{}", strings.error_raw_mode);
-        exit(1);
+    if let Err(e) = enable_raw_mode() {
+        fail(
+            &strings.error_raw_mode_with(&e.to_string()),
+            &strings,
+            &store_error,
+        );
     }
     let mut stdout = io::stdout();
     // EnableMouseCapture перехватывает клики терминалом — текст не выделяется.
@@ -73,19 +91,24 @@ async fn main() {
         crossterm::event::EnableMouseCapture,
         PushKeyboardEnhancementFlags(kitty_flags)
     ) {
-        eprintln!("{}", strings.error_alt_screen_enter_with(&e.to_string()));
-        exit(1);
+        // Raw mode уже включён — обязательно вернуть терминал перед выходом.
+        let _ = disable_raw_mode();
+        fail(
+            &strings.error_alt_screen_enter_with(&e.to_string()),
+            &strings,
+            &store_error,
+        );
     }
 
     // Приложение владеет хранилищем дальше: одно соединение на процесс.
-    match app::App::init(strings.clone(), store, root, config).await {
+    let app_result = match app::App::init(strings.clone(), store, root, config).await {
         Ok(mut app) => app.run().await,
-        Err(e) => {
-            eprintln!("{e:#}");
-            exit(1);
-        }
-    }
+        Err(e) => Err(e),
+    };
 
+    // Восстанавливаем терминал при ЛЮБОМ исходе: ошибка приложения не
+    // должна оставлять пользователя в альтернативном экране и raw mode.
+    let mut failed = false;
     if let Err(e) = execute!(
         stdout,
         crossterm::event::DisableMouseCapture,
@@ -93,9 +116,27 @@ async fn main() {
         LeaveAlternateScreen
     ) {
         eprintln!("{}", strings.error_alt_screen_leave_with(&e.to_string()));
+        failed = true;
+    }
+    if let Err(e) = disable_raw_mode() {
+        eprintln!(
+            "{}",
+            strings.error_line_with(&format!("не удалось выключить raw mode: {e}"))
+        );
+        failed = true;
+    }
+    if let Err(e) = app_result {
+        eprintln!("{e:#}");
+        failed = true;
+    }
+    // Store мог быть перемещён в App и упасть в init: слот переживает его.
+    if let Some(e) = store_error.get() {
+        eprintln!("{}", strings.error_line_with(&e));
+        failed = true;
+    }
+    if failed {
         exit(1);
     }
-    disable_raw_mode().unwrap_or_else(|e| panic!("не удалось выключить raw mode: {e}"));
 }
 
 // Разбор аргументов: `rap-tui [путь-к-папке] [--lang код]`.
@@ -195,5 +236,14 @@ mod tests {
         let (lang, path) = parse_args_from(&args);
         assert_eq!(lang, Some("--weird".to_string()));
         assert_eq!(path, Some(PathBuf::from("/music")));
+    }
+
+    #[test]
+    fn escape_config_alias_matches_terminal_key() {
+        use crossterm::event::KeyCode;
+        use rap_store::config::Key;
+
+        let from_config = Key::parse("Escape").expect("Escape должен разбираться");
+        assert_eq!(crate::app::config_key(KeyCode::Esc), Some(from_config));
     }
 }
